@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ALargeSmall, ArrowDownUp, ChevronLeft, ChevronRight, CircleDot, FileText, Filter, Gauge, Languages, Layers, ListTree, MessageSquare, MousePointer2, MoveVertical, Palette, PanelLeft, PanelTop, Rows3, Search, Shapes, Smartphone, Sparkles, SquareTerminal, SunMoon, Tag, Type } from "lucide-react";
+import { ALargeSmall, ArrowDownUp, ChevronLeft, ChevronRight, CircleDot, FileText, Filter, Folder, Gauge, Languages, Layers, ListTree, MessageSquare, MousePointer2, MoveVertical, Palette, PanelLeft, PanelTop, Rows3, Search, Shapes, Smartphone, Sparkles, SquareTerminal, SunMoon, Tag, Type } from "lucide-react";
 
 import { Markdown } from "./Markdown.tsx";
 import { chatFontSize, MARKDOWN_STYLES, MOBILE_TERMINAL_QUERY, terminalFontSize, terminalLineHeightSetting, useSettings, uiFontSize, type MarkdownStyle } from "../lib/settings.ts";
@@ -401,7 +401,7 @@ export function AppearancePage() {
       </SettingsRow>}
     </SettingsGroup>
 
-    <SettingsFold kind="more" keys={["autoTabNames", "sidebarFilter", ...(phone ? [] : ["sidebarPeek"] as const), "sidebarBackgroundWorkspaces", "sidebarContext", "sidebarAgentTree", ...(settings.sidebarAgentTree ? ["sidebarHideAgentsList"] as const : []), ...(settings.sidebarAgentTree && settings.sidebarHideAgentsList ? [] : ["sidebarListSwitch"] as const), "foldHelpers", "agentMarks", "statusIndicators", "fileFontSize", "workingStyle"]}>
+    <SettingsFold kind="more" keys={["autoTabNames", "sidebarFilter", ...(phone ? [] : ["sidebarPeek"] as const), "sidebarBackgroundWorkspaces", "sidebarContext", "herdrAppFolders", "sidebarAgentTree", ...(settings.sidebarAgentTree ? ["sidebarHideAgentsList"] as const : []), ...(settings.sidebarAgentTree && settings.sidebarHideAgentsList ? [] : ["sidebarListSwitch"] as const), "foldHelpers", "agentMarks", "statusIndicators", "fileFontSize", "workingStyle"]}>
       <SettingsGroup title={t("Sidebar")} section="sidebar-more" heading>
         <SettingsRow icon={Tag} label={t("Name tabs from the first message")} description={t("On every device, a tab that has only a number shows the first few words of the first message sent in it. A name you gave a tab is never replaced.")} reset={["autoTabNames"]}>
           <Toggle label={t("Name tabs from the first message")} checked={settings.autoTabNames} onChange={(autoTabNames) => update({ autoTabNames })} />
@@ -417,6 +417,9 @@ export function AppearancePage() {
         </SettingsRow>
         <SettingsRow icon={Gauge} label={t("Context left on agent rows")} description={t("On this device, each agent's row shows how much of its context is left, as the ring in the message box does. It turns red at 20% or less, and shows only for agents whose context size is known.")}>
           <Toggle label={t("Context left on agent rows")} checked={settings.sidebarContext} onChange={(sidebarContext) => update({ sidebarContext })} />
+        </SettingsRow>
+        <SettingsRow icon={Folder} label={t("herdr-app folders in the PCs list")} description={t("On this device, a workspace in a herdr-app folder is named folder / workspace. Off shows the workspace's own name.")}>
+          <Toggle label={t("herdr-app folders in the PCs list")} checked={settings.herdrAppFolders} onChange={(herdrAppFolders) => update({ herdrAppFolders })} />
         </SettingsRow>
         <SettingsRow icon={ListTree} label={t("Agents under workspaces")} description={t("On this device, the PCs list shows each workspace's agents under it.")}>
           <Toggle label={t("Agents under workspaces")} checked={settings.sidebarAgentTree} onChange={(sidebarAgentTree) => update({ sidebarAgentTree })} />

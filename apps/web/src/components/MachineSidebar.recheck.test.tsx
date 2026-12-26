@@ -65,6 +65,7 @@ const mount = async (machines: Machine[], watching = false) => {
   await page.render(<SettingsProvider>{sidebar(machines, watching)}</SettingsProvider>);
   await showOffline();
 };
+const asksFolders = (input: RequestInfo | URL) => (input instanceof Request ? input.url : String(input)).endsWith("/api/space-folders");
 const recheckButtons = () => [...page.container.querySelectorAll<HTMLButtonElement>("button.machine-recheck")];
 // a PC's menu follows its row and closes once the row has no room in view: happy-dom lays nothing out, so every box gets one
 const laidOut = () => {
@@ -81,6 +82,7 @@ it("asks the server to try an off PC now on Check again, once per hold however o
   jest.useFakeTimers();
   const asked: { url: string; method: string | undefined }[] = [];
   using _fetched = spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (asksFolders(input)) return Response.json({ list: [], folder_by_space: {}, pins: {} });
     asked.push({ url: String(input), method: init?.method });
     return new Response(JSON.stringify({ error: { code: "machine_offline", message: "This PC is disconnected" } }), { status: 503, headers: { "content-type": "application/json" } });
   }) as typeof fetch);
@@ -178,7 +180,8 @@ it("says nothing of an earlier ask that fails after a later one", async () => {
   jest.useFakeTimers();
   const first = Promise.withResolvers<Response>();
   let calls = 0;
-  using _fetched = spyOn(globalThis, "fetch").mockImplementation((async (_input: RequestInfo | URL, _init?: RequestInit) => {
+  using _fetched = spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL, _init?: RequestInit) => {
+    if (asksFolders(input)) return Response.json({ list: [], folder_by_space: {}, pins: {} });
     calls++;
     return calls === 1 ? first.promise : new Response(JSON.stringify({ error: { code: "machine_offline", message: "This PC is disconnected" } }), { status: 503, headers: { "content-type": "application/json" } });
   }) as typeof fetch);

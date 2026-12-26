@@ -112,7 +112,7 @@ function ownTree() {
   const requests: string[] = [];
   const reopen = () => { opens += 1; };
   const carrier = { ...previous, kind: "relay" as const, unreached: "pc" as const,
-    fetch: async (url: string) => { requests.push(url); return new Response(null, { status: 503 }); },
+    fetch: async (url: string) => { if (!url.endsWith("/api/space-folders")) requests.push(url); return new Response(null, { status: 503 }); },
   };
   const useCarrier = (reconnectNow?: () => void, live = false) => setTransport(routedTransport(
     { ...carrier, ...(live ? { route: "relay", unreached: undefined } as const : {}), ...(reconnectNow === undefined ? {} : { reconnectNow }) }, { transportOf: () => undefined }));

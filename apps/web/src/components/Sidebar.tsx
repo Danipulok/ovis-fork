@@ -36,6 +36,8 @@ import { useAnnouncedText } from "../lib/useAnnouncedText.ts";
 import { useWorktreeBranches } from "../lib/useWorktreeBranches.ts";
 import { useSessionHistoryOffered } from "../lib/useSessionHistoryOffered.ts";
 import { useRepositoryWorkspaces } from "../lib/repositoryWorkspaces.ts";
+import { useSpaceFolders } from "../lib/useSpaceFolders.ts";
+import { folderOf } from "../../../../packages/protocol/space-folders.ts";
 import { watchTouchReorder } from "../lib/touchReorder.ts";
 import { isBackgroundWorkspace, placeBlock, splitBackgroundGroups, workspaceMoves, worktreeGroups as groupWorktrees } from "../lib/workspaceOrder.ts";
 import { worktreeLabel } from "../lib/worktreeName.ts";
@@ -115,13 +117,14 @@ export interface SidebarProps {
 
 export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, selectedPaneId, actions, watching = false, agentOwnItems }: SidebarProps) {
   const t = useT();
-  const { twoLine, agentTree, backgroundApart, autoTabNames, sidebarContext } = useSettingsSelector(
+  const { twoLine, agentTree, backgroundApart, autoTabNames, sidebarContext, herdrAppFolders } = useSettingsSelector(
     (s) => ({
       twoLine: s.sidebarRows === "two",
       agentTree: showsWorkspaceTree(s),
       backgroundApart: s.sidebarBackgroundWorkspaces,
       autoTabNames: s.autoTabNames,
       sidebarContext: s.sidebarContext,
+      herdrAppFolders: s.herdrAppFolders,
     }),
     shallowEqual,
   );
@@ -166,6 +169,7 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
     setBackgroundCollapsed(!backgroundCollapsed);
     try { localStorage.setItem(backgroundFoldKey(machineId), backgroundCollapsed ? "0" : "1"); } catch { /* storage denied: this page keeps it */ }
   };
+  const spaceFolders = useSpaceFolders(machineId, herdrAppFolders);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   // a workspace holding a locked pinned agent (lib/paneLocks.ts) is closed or deleted from no menu here
@@ -296,6 +300,12 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
     || (online && rollupStatus((panesByWorkspace.get(member.workspace_id) ?? EMPTY_PANES).map((pane) => sidebarStatus(machineId, store.pane(machineId, pane)))) === "blocked"));
   const drawnGroup = (group: WorkspaceGroup<WorkspaceInfo>): boolean => (panesByWorkspace.get(group.workspace.workspace_id)?.length ?? 0) > 0;
   const worktreeIds = new Set(worktreeGroups.flatMap((group) => group.children.map((child) => child.workspace_id)));
+  // the folder a workspace works in, as herdr-app places it: its first pane's folder
+  const placeOf = useMemo(() => {
+    const places = new Map<string, string>();
+    for (const pane of snapshot?.panes ?? []) if (pane.cwd && !places.has(pane.workspace_id)) places.set(pane.workspace_id, pane.cwd);
+    return places;
+  }, [snapshot?.panes]);
   type Parts = { people: WorkspaceGroup<WorkspaceInfo>[]; background: WorkspaceGroup<WorkspaceInfo>[]; shown: WorkspaceGroup<WorkspaceInfo>[] };
   const parts = (groups: WorkspaceGroup<WorkspaceInfo>[]): Parts => {
     if (!backgroundApart) return { people: groups, background: [], shown: [] };
@@ -808,6 +818,8 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
     const compact = !twoLine;
     // only a worktree herdr opened has a name it made: a name the user chose is drawn whole
     const shownTitle = compact && linked ? compactWorktreeName(rowTitle) : rowTitle;
+    // a linked worktree is drawn under its workspace, whose row already names the folder
+    const spaceFolder = nested ? null : folderOf(workspace.workspace_id, spaceFolders, placeOf.get(workspace.workspace_id) ?? null)?.name ?? null;
     const tailBranch = compact ? compactBranch(branchTitle) : null;
     const branchTail = tailBranch !== null && branchTitle !== null && !sameName(branchTitle, rowTitle) && tailBranch !== worktreeLabel(shownTitle) ? tailBranch : null;
     const branchNote = branchTitle && branchTitle !== workspace.label ? branchTitle : null;
@@ -922,7 +934,7 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
           data-pane={pane.pane_id}
           aria-current={selected ? "true" : undefined}
           aria-expanded={foldable ? !agentsAway : undefined}
-          title={[`${pane.pane_id} — ${rowTitle}`, branchNote, ...paths, paneTitle(pane), agentsTitle(workspace)].filter(Boolean).join(" — ")}
+          title={[`${pane.pane_id} — ${spaceFolder === null ? "" : `${spaceFolder} / `}${rowTitle}`, branchNote, ...paths, paneTitle(pane), agentsTitle(workspace)].filter(Boolean).join(" — ")}
           onPointerEnter={() => { if (online && !selected && pane.agent != null) scheduleHoverPrefetch(`sidebar-ws:${machineId}:${pane.pane_id}`, () => warmPaneSwitch(pressPane, machineId, pane.pane_id)); }}
           onPointerLeave={() => cancelHoverPrefetch()}
           onFocus={() => { if (online && !selected && pane.agent != null) scheduleHoverPrefetch(`sidebar-ws:${machineId}:${pane.pane_id}`, () => warmPaneSwitch(pressPane, machineId, pane.pane_id)); }}
@@ -965,12 +977,14 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
             }}
           /> : place !== null ? <span className="workspace-copy is-two-line flex flex-col items-stretch justify-center flex-auto gap-[var(--space-1)] min-w-0">
             <span className="workspace-line flex items-baseline gap-[var(--space-2)] min-w-0">
+              {spaceFolder !== null && <span className={cn("workspace-in-folder flex-none max-w-[40%] overflow-hidden text-md leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap", selected ? "text-text-strong font-[var(--fw-selected)]" : "text-text-dim font-[var(--fw-regular)]", context && FILTER_DIM_TEXT)}>{spaceFolder} /</span>}
               <span className={cn("workspace-name flex-[0_1_auto] min-w-0 overflow-hidden text-md leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap", selected ? "text-text-strong font-[var(--fw-selected)]" : "text-text-dim font-[var(--fw-regular)]", context && FILTER_DIM_TEXT)}>{rowTitle}</span>
               {foldedCount > 0 && <span className="workspace-fold-count flex-none text-text-dim text-xs tabular-nums leading-[var(--lh-tight)]" aria-hidden="true">+{foldedCount}</span>}
               {filterNote}
             </span>
             {place && <span className="workspace-place min-w-0 overflow-hidden text-text-dim text-xs leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap">{place}</span>}
           </span> : <span className="workspace-copy flex items-baseline flex-auto gap-[var(--space-2)] min-w-0">
+            {spaceFolder !== null && <span className={cn("workspace-in-folder flex-none max-w-[40%] overflow-hidden text-md leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap", selected ? "text-text-strong font-[var(--fw-selected)]" : "text-text-dim font-[var(--fw-regular)]", context && FILTER_DIM_TEXT)}>{spaceFolder} /</span>}
             <span className={cn("workspace-name flex-[0_1_auto] min-w-0 overflow-hidden text-md leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap", selected ? "text-text-strong font-[var(--fw-selected)]" : "text-text-dim font-[var(--fw-regular)]", context && FILTER_DIM_TEXT)}>{shownTitle}</span>
             {!compact && secondaryBranch && <span className={cn("worktree-workspace-label flex-1 min-w-0 overflow-hidden text-text-dim text-xs leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap", context && selected && "hidden")}>{secondaryBranch}</span>}
             {branchTail && <span className={cn("workspace-branch-tail flex-[0_99999_auto] min-w-0 overflow-hidden text-text-dim text-sm leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap", !menuOpen && "[@media(hover:hover)_and_(pointer:fine)]:invisible [@media(hover:hover)_and_(pointer:fine)]:group-hover/wh:visible [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/wh:visible")}>{branchTail}</span>}

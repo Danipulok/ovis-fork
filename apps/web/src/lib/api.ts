@@ -1,5 +1,6 @@
 import { beginSessionMove, currentCodexTarget, namesSession, paneKey, sessionNow } from "./liveSessions.ts";
 import type { SeenFinish, SeenPresentation } from "../../../../packages/protocol/seen.ts";
+import { spaceFoldersOf, type SpaceFolders } from "../../../../packages/protocol/space-folders.ts";
 import { resumeConnectionTraces } from "./connectionTrace.ts";
 import type { SystemReport } from "../../../../packages/protocol/system.ts";
 import type { MovePlanResponse } from "../../../../packages/protocol/runtime-move.ts";
@@ -74,6 +75,11 @@ export async function shareSeen(finish: SeenFinish, presented?: SeenPresentation
   // another PC the hosted app opens itself (relay/otherPcs.ts) is told on its own session, of its own pane
   const other = otherPcServer(finish.pc) !== null;
   return host.panes.shareSeen(other ? { ...finish, pc: LOCAL_MACHINE } : finish, presented, other ? finish.pc : LOCAL_MACHINE);
+}
+
+export async function fetchSpaceFolders(signal?: AbortSignal): Promise<SpaceFolders> {
+  try { return spaceFoldersOf(await getJson<unknown>("/api/space-folders", { cache: "no-store", ...(signal ? { signal } : {}) })); }
+  catch (error) { if (error instanceof ApiError && error.status === 404) return spaceFoldersOf(null); throw error; }
 }
 
 const telemetryStatusListeners = new Set<(status: TelemetryStatus | null) => void>();

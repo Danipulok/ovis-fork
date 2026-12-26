@@ -2,6 +2,7 @@ import { jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { handleTelemetryRequest } from "../services/telemetry.ts";
 import { handlePreferencesRequest } from "../services/preferences.ts";
 import { handleSeenRequest } from "../services/notify/seen.ts";
+import { handleSpaceFoldersRequest, spaceFoldersPath } from "../services/space-folders.ts";
 import { handleSystemRequest } from "../services/system-stats.ts";
 import { USER_FONTS_PATH } from "../../../packages/protocol/user-fonts.ts";
 import { handleUserFontsRequest } from "../services/user-fonts.ts";
@@ -19,6 +20,7 @@ export function serviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteA
   if (pathname === "/api/preferences") { setRequestRoute(pathname); return handlePreferencesRequest(request, preferences); }
   // the finishes read in some browser of this server; a watching device reads them and cannot add to them (above)
   if (pathname === "/api/seen") { setRequestRoute(pathname); return handleSeenRequest(request, seen); }
+  if (pathname === "/api/space-folders") { setRequestRoute(pathname); return handleSpaceFoldersRequest(request, options.localFiles === false ? null : spaceFoldersPath()); }
 
   if (pathname === "/api/system") { setRequestRoute(pathname); return handleSystemRequest(request, ctx.services.systemSampler); }
   if (pathname === USER_FONTS_PATH || pathname.startsWith(`${USER_FONTS_PATH}/`)) return handleUserFontsRequest(request, pathname, ctx.services.fontsDir, url.search);
