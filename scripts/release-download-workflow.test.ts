@@ -84,6 +84,9 @@ test("the GitHub job token given to release downloads is step-local and runs onl
 
 // Existing non-download uses, each allowed only at this step's env.GH_TOKEN.
 const otherUses = [
+  "kai-release.yml/release/Pick the next upstream release",
+  "kai-release.yml/release/Push main and the tag",
+  "kai-release.yml/release/Publish the release",
   "android-play.yml/verify/Verify release and download attested shell",
   "android-play.yml/upload/Pick versionCode and versionName from Google Play",
   "android-play.yml/upload/Upload to Google Play",
