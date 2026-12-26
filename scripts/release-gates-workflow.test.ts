@@ -47,6 +47,17 @@ const runs = (job: Job | undefined, text: string): boolean => (job?.steps ?? [])
 
 /** Publishing workflows that only publish what passed the release check: why, and the condition in the file that makes it so. */
 const COVERED: Record<string, { why: string; holds: (workflow: Workflow, text: string) => boolean }> = {
+  "kai-release.yml": {
+    why: "releases only an upstream vX.Y.Z release, merged and checked earlier in the same job",
+    holds: (workflow, text) => {
+      const steps = (workflow.jobs["release"]?.steps ?? []).filter((step) => step.name);
+      const found = "steps.next.outputs.found == 'true'";
+      return JSON.stringify(steps.map((step) => [step.name, step.if])) === JSON.stringify([
+        ["Pick the next upstream release", undefined], ["Merge the release into main", found], ["Check the merge", found], ["Build the web app", found],
+        ["Push main and the tag", "steps.merge.outputs.push == 'true'"], ["Publish the release", found],
+      ]) && steps[2]?.run === "bun install --frozen-lockfile\nbun run typecheck\nbun run test:unit\n" && text.includes("\ndefaults:\n  run:\n    shell: bash\n") && !JSON.stringify(workflow).includes('"continue-on-error"');
+    },
+  },
   "release.yml": {
     why: "its preflight runs the strict check, --release, and every job that publishes waits for it",
     holds: (workflow) => runs(workflow.jobs["preflight"], 'bun scripts/release-guards.ts --release "$RELEASE_VERSION"') &&

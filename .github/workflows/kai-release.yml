@@ -1,0 +1,115 @@
+name: Kai release
+# This fork is upstream's releases plus the commits of `main`. Every six hours this takes the next upstream release, one
+# a run: vX.Y.Z is merged into main, checked, tagged vX.Y.Z-kai and released with the web app's archive. A conflict or a
+# failed check fails the run and pushes nothing. Merge that release into main by hand, not squashed, and the next run
+# releases it.
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kai-release
+  cancel-in-progress: false
+
+# with no shell named, GitHub runs steps without `pipefail`: a `tar` that fails into `gzip` would still be published
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#defaultsrunshell
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      UPSTREAM: ovis-sh/ovis
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pick the next upstream release
+        id: next
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --quiet --no-tags "https://github.com/$UPSTREAM.git" '+refs/tags/v*:refs/tags/v*'
+          releases=$(gh release list --repo "$UPSTREAM" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName' | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V)
+          ours=$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')
+          held=$(git for-each-ref --merged HEAD --format='%(refname:lstrip=2)' refs/tags | grep -xF "$releases" | sort -V | tail -n 1)
+          # from the newest release main holds, the oldest one without a -kai release
+          tag=$(sed -n "/^$held\$/,\$p" <<< "$releases" | sed 's/$/-kai/' | grep -vxF "$ours" | head -n 1) || true
+          echo "main holds $held, next is ${tag:-nothing}"
+          echo "TAG=${tag%-kai}" >> "$GITHUB_ENV"
+          echo "found=${tag:+true}" >> "$GITHUB_OUTPUT"
+
+      - name: Merge the release into main
+        id: merge
+        if: steps.next.outputs.found == 'true'
+        run: |
+          # a run that pushed the tag and then failed left only the release to make
+          if git rev-parse --quiet --verify "refs/tags/$TAG-kai" > /dev/null; then
+            git switch --detach "$TAG-kai"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # [skip ci]: this run checks the merge itself
+          git merge -m "chore(sync): merge upstream $TAG [skip ci]" "refs/tags/$TAG"
+          git tag "$TAG-kai"
+          echo "push=true" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/setup-ci
+        if: steps.next.outputs.found == 'true'
+        with:
+          node: 'true'
+          pty-host: 'true'
+          cache: none
+
+      - name: Check the merge
+        if: steps.next.outputs.found == 'true'
+        env:
+          UNIT_TEST_WORKERS: 4
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run test:unit
+
+      - name: Build the web app
+        if: steps.next.outputs.found == 'true'
+        run: |
+          bun run build:shell
+          mkdir "$RUNNER_TEMP/shell"
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - -C dist-shell . | gzip -n > "$RUNNER_TEMP/shell/dist-shell.tar.gz"
+          cd "$RUNNER_TEMP/shell"
+          sha256sum dist-shell.tar.gz | tee dist-shell.tar.gz.sha256
+
+      # GITHUB_TOKEN may not push a commit that edits a workflow, as upstream's releases do, so a deploy key pushes.
+      # https://github.com/orgs/community/discussions/35410
+      # https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys#deploy-keys
+      - name: Push main and the tag
+        if: steps.merge.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_KEY: ${{ secrets.KAI_DEPLOY_KEY }}
+        run: |
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git push --atomic "git@github.com:$GITHUB_REPOSITORY.git" HEAD:refs/heads/main "refs/tags/$TAG-kai"
+
+      - name: Publish the release
+        if: steps.next.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG-kai" "$RUNNER_TEMP"/shell/* --verify-tag --latest --title "Ovis $TAG-kai" \
+            --notes "[Ovis $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) plus this fork's changes. \`dist-shell.tar.gz\` is the web app."
