@@ -7,6 +7,7 @@ export const SETTINGS_ACCESS_JA: Record<string, string> = {
 "phone browser PC pair pairing code QR relay Tailscale Wi-Fi SSH Portal add PC remote PCs": "スマートフォン ブラウザー PC ペアリング コード QR リレー Tailscale Wi-Fi SSH Portal PC を追加 リモート PC",
   "Devices and access": "デバイスとアクセス",
   "Named agent groups": "名前付きエージェントグループ",
+  "herdr-app folders in the PCs list": "PC 一覧に herdr-app のフォルダー",
   "Agents under workspaces": "ワークスペースの下にエージェント",
   "List switch atop the sidebar": "サイドバー上部の一覧切り替え",
   "Hide the Agents list": "エージェント一覧を隠す",

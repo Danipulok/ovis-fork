@@ -448,6 +448,7 @@ export async function route(url: URL, method: string, init: RequestInit | undefi
     if (orderControl.holdGets) await new Promise<void>((resolve) => orderControl.gets.push(resolve));
     return json({ machines: roster });
   }
+  if (path === "/api/space-folders") return noStore({ list: [], folder_by_space: {}, pins: {} });
   if (path === "/api/seen") return method === "POST" ? noContent() : noStore({ finishes: [] });
   // the demo's skills are current, and it writes none to the visitor's PC
   if (path === "/api/agent-skills") {

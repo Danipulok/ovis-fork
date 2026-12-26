@@ -85,6 +85,8 @@ export interface Settings {
   sidebarRows: SidebarRows;
   sidebarFilter: boolean;
   sidebarContext: boolean;
+  /** name a workspace in a herdr-app folder `<folder> / <workspace>` */
+  herdrAppFolders: boolean;
   foldHelpers: boolean;
   sidebarAgentTree: boolean;
   sidebarHideAgentsList: boolean;
@@ -289,6 +291,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sidebarRows: "one",
   sidebarFilter: false,
   sidebarContext: false,
+  herdrAppFolders: true,
   foldHelpers: false,
   sidebarAgentTree: false,
   sidebarHideAgentsList: false,

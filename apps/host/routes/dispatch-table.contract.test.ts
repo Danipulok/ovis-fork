@@ -47,6 +47,7 @@ import * as relayRoutes from "../relay/routes.ts";
 import * as accountRoutes from "../account/routes.ts";
 import * as telemetry from "../services/telemetry.ts";
 import * as usageModule from "../services/usage/usage.ts";
+import * as spaceFolders from "../services/space-folders.ts";
 import * as systemStats from "../services/system-stats.ts";
 import * as userFonts from "../services/user-fonts.ts";
 import * as voiceModule from "../services/voice.ts";
@@ -122,7 +123,7 @@ beforeAll(() => {
     [joinNotices, "handleJoinSeen"], [tailnetNodes, "handleTailnetNodeRequest"], [deviceRequests, "handleDeviceRequest"],
     [updateApi, "handleUpdateRequest"], [herdrUpdate, "handleHerdrUpdateRequest"], [portal, "handlePortalRequest"],
     [accountRoutes, "handleAccountRequest"], [relayRoutes, "handleRelayRequest"], [telemetry, "handleTelemetryRequest"],
-    [preferencesModule, "handlePreferencesRequest"], [seenModule, "handleSeenRequest"], [systemStats, "handleSystemRequest"],
+    [preferencesModule, "handlePreferencesRequest"], [seenModule, "handleSeenRequest"], [spaceFolders, "handleSpaceFoldersRequest"], [systemStats, "handleSystemRequest"],
     [userFonts, "handleUserFontsRequest"], [usageModule, "handleUsageRequest"], [usageModule, "handleSharedUsageRequest"], [usageModule, "handleStatuslineRequest"],
     [voiceModule, "handleVoiceRequest"], [alertWebhook, "handleAlertWebhookRequest"], [backgroundAgent, "handleBackgroundAgentRequest"],
     [sessionHistory, "handleSessionHistoryRequest"], [sessionHistory, "handleSessionResumeRequest"], [staticRoutes, "serveStatic"],
@@ -246,6 +247,7 @@ const REQUESTS: readonly (readonly [Caller, string, string])[] = [
   ["owner", "POST", "/api/telemetry"],
   ["owner", "GET", "/api/preferences"],
   ["owner", "GET", "/api/seen"],
+  ["owner", "GET", "/api/space-folders"],
   ["owner", "GET", "/api/system"],
   ["owner", "GET", "/api/fonts"],
   ["owner", "GET", "/api/fonts/a.woff2"],
@@ -394,6 +396,7 @@ const EXPECTED: readonly string[] = [
   "owner POST /api/telemetry => 299 /api/telemetry timeout(60) handleTelemetryRequest",
   "owner GET /api/preferences => 299 /api/preferences timeout(60) handlePreferencesRequest",
   "owner GET /api/seen => 299 /api/seen timeout(60) handleSeenRequest",
+  "owner GET /api/space-folders => 299 /api/space-folders timeout(60) handleSpaceFoldersRequest",
   "owner GET /api/system => 299 /api/system timeout(60) handleSystemRequest",
   "owner GET /api/fonts => 299 unmatched timeout(60) handleUserFontsRequest",
   "owner GET /api/fonts/a.woff2 => 299 unmatched timeout(60) handleUserFontsRequest",
