@@ -1,6 +1,7 @@
 /** A pane's Codex processes, and the rollouts they hold open or their own app server runs. */
 import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import nodePath, { join } from "node:path";
+import { argvOf, statWords } from "../../platform/linux-process.ts";
 import { processStartIdentity } from "../../platform/process-start.ts";
 import type { AgentInfo } from "../../../../packages/protocol/runtime-api.ts";
 import { agentGet, HerdrError, paneGet, paneProcessInfo, type ProcessInfo } from "../../herdr/client.ts";
@@ -55,7 +56,9 @@ export async function windowsShellCodex(
   const rows = await table();
   if (rows.length === 0) return null;
   const candidates = descendantProcesses(rows, shellPid).filter(
-    (entry) => Number.isSafeInteger(entry.pid) && entry.pid > 1 && isCodexExecutable(entry.argv),
+    (entry) => Number.isSafeInteger(entry.pid) && entry.pid > 1 && isCodexExecutable(entry.argv)
+      // the app servers a Codex runs beside its terminal are no Codex of the pane
+      && !(localCodexCommand(entry.argv) === "app-server" && !isCodexInterpreter(entry.argv[0] ?? "")),
   );
   return currentWindowsProcesses(rows, candidates, [shellPid]);
 }
@@ -93,9 +96,8 @@ export async function codexProcessesOf(
       if (foreground.argv?.length || platform !== "linux" || processInfo?.other_machine) return foreground;
       // herdr can report only pid/name. Read this process, never infer argv from
       // its name; an exited or inaccessible process provides no binding evidence.
-      try {
-        return { ...foreground, argv: readFileSync(`/proc/${foreground.pid}/cmdline`, "utf8").split("\0") };
-      } catch { return foreground; }
+      const argv = argvOf(foreground.pid);
+      return argv === null ? foreground : { ...foreground, argv };
     })
     .filter((foreground) => isCodexExecutable(Array.isArray(foreground.argv) ? foreground.argv : []));
   if (platform === "win32" && list.some(({ argv }) => localCodexCommand(argv) !== "interactive")) return { list: [], key: "" };
@@ -157,6 +159,25 @@ export async function openRollouts(paneId: string, home: string, known?: Process
   return { codexProcesses, processes, ...await readHeldRollouts(codexProcesses, home) };
 }
 
+/** So many files of a process are looked at, and so often anew where one of them was closed meanwhile. */
+const FILES = 512, LOOKS = 5;
+/**
+ * What each open file of a process is called. A program opens and closes files all the time, and one that is gone before its name
+ * was read says nothing of the others: so all are looked at anew. `complete`: every one was read, in one look.
+ */
+function openFiles(pid: number): { files: { link: string; target: string }[]; complete: boolean } {
+  for (let looks = 1; ; looks++) {
+    let descriptors: string[], complete = true, gone = false;
+    try { descriptors = readdirSync(`/proc/${pid}/fd`); } catch { return { files: [], complete: false }; }
+    if (descriptors.length > FILES) complete = false;
+    const files = descriptors.slice(0, FILES).flatMap((descriptor) => {
+      const link = `/proc/${pid}/fd/${descriptor}`;
+      try { return [{ link, target: readlinkSync(link) }]; } catch (error) { complete = false; gone ||= (error as NodeJS.ErrnoException).code === "ENOENT"; return []; }
+    });
+    if (!gone || looks === LOOKS) return { files, complete };
+  }
+}
+
 export async function readHeldRollouts(codexProcesses: readonly { readonly pid: number }[] | "all-codex", home: string) {
   const open = new Set<string>();
   // the exact dev:ino of the file each held rollout is, as the process holds it: a rename over its path cannot change it (#3402)
@@ -206,13 +227,10 @@ export async function readHeldRollouts(codexProcesses: readonly { readonly pid: 
   if (codexProcesses === "all-codex") return { open, held, complete };
   for (const process of codexProcesses) {
     if (globalThis.process.platform === "darwin") continue;
-    let descriptors: string[];
-    try { descriptors = readdirSync(`/proc/${process.pid}/fd`); } catch { complete = false; continue; }
-    if (descriptors.length > 512) complete = false;
-    for (const descriptor of descriptors.slice(0, 512)) {
+    const all = openFiles(process.pid);
+    complete &&= all.complete;
+    for (const { link, target } of all.files) {
       try {
-        const link = `/proc/${process.pid}/fd/${descriptor}`;
-        const target = readlinkSync(link);
         if (!target.endsWith(".jsonl")) continue;
         const path = codexRolloutPath(target, home);
         if (!path) continue;
@@ -235,10 +253,8 @@ export async function readHeldRollouts(codexProcesses: readonly { readonly pid: 
 
 type RolloutDescriptorProof = { readonly path: string; readonly identity: string; readonly server?: string };
 
-function linuxParent(pid: number): number {
-  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-  return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-}
+/** Throws when the process cannot be read: a TUI that is gone has no server to look for. */
+const linuxParent = (pid: number): number => Number(statWords(readFileSync(`/proc/${pid}/stat`, "utf8"))?.[1]);
 
 /** Herdr can report both the npm launcher and its native child. Only the child owns the connection. */
 function remoteClient(processes: readonly { pid: number; argv?: string[] }[], endpoint: string): number | null {
@@ -275,9 +291,7 @@ export async function ownServerRollout(codexProcesses: readonly { pid: number; a
         catch { continue; }
         for (const pid of children) {
           if (pid === tui.pid || !Number.isInteger(pid) || pid <= 0) continue;
-          let argv: string[];
-          try { argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { continue; }
-          if (codexAppServerSocket(argv) === remote) servers.set(pid, remote);
+          if (codexAppServerSocket(argvOf(pid) ?? []) === remote) servers.set(pid, remote);
         }
       }
     } catch { return null; }
@@ -289,9 +303,7 @@ export async function ownServerRollout(codexProcesses: readonly { pid: number; a
     if (!endpoint || (!endpoint.startsWith("unix:///") && !loopbackAddress(endpoint))) return null;
     try {
       const pid = (await heldThreadIds(home))?.get(external.thread.toLowerCase())?.pid;
-      if (!pid) return null;
-      const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
-      if (codexAppServerSocket(argv) !== endpoint) return null;
+      if (!pid || codexAppServerSocket(argvOf(pid) ?? []) !== endpoint) return null;
       servers.set(pid, endpoint);
     } catch { return null; }
   }

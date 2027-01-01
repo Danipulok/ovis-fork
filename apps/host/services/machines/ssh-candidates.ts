@@ -1,8 +1,7 @@
 /**
- * Settings → Devices and PCs → Add a connection → SSH: the PCs this PC's server could reach over SSH, for one
- * tap to open Add PC with the address filled in. Two sources, both read only, neither connected to:
- * the hosts named in its own account's ssh config, and the other PCs of its own Tailscale login (reached by
- * their MagicDNS name, over SSH like any other address, never through the relay).
+ * The PCs this PC knows, which the phone apps' own SSH reads (GET /api/machines/ssh-candidates) to offer them for adding
+ * on the phone. Two sources, both read only, neither connected to: the hosts named in this account's ssh config, and
+ * the other PCs of its own Tailscale login, by their MagicDNS name.
  */
 import { isIP } from "node:net";
 import { homedir } from "node:os";
@@ -54,7 +53,7 @@ export const readTailscaleStatus = async (): Promise<string | null> => {
 export interface SshCandidate {
   /** the Host alias, or the Tailscale machine name */
   name: string;
-  /** what Add PC connects to: the alias itself (ssh resolves it through the config), or the MagicDNS name */
+  /** what ssh connects to: the alias itself (resolved through the config), or the MagicDNS name */
   destination: string;
   /** user@hostname as the config resolves it, or the MagicDNS name; null when the alias says nothing more */
   detail: string | null;
@@ -66,6 +65,8 @@ export interface SshCandidate {
   user?: string | null;
   /** the Port the config sets for it, when it sets one */
   port?: number;
+  /** set when ssh goes there by way of another computer, or when where it goes is not known here: two of one address may be two PCs */
+  indirect?: true;
 }
 
 export interface SshCandidatesOptions {
@@ -142,6 +143,7 @@ async function listCandidates(options: SshCandidatesOptions): Promise<SshCandida
       ...(peer === undefined ? {} : { tailnet: peer.dnsName }),
       ...(user !== null ? { user } : host.userUnknown === true ? { user: null } : {}),
       ...(host.port === undefined ? {} : { port: host.port }),
+      ...(host.proxied === true || host.undetermined === true ? { indirect: true } : {}),
     });
   }
   const fromTailnet: SshCandidate[] = peers

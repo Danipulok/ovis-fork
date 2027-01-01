@@ -149,14 +149,14 @@ it("uses one transcript reader for history and live output, and only the agent's
   live.write(entry + "\n");
   expect(live.snapshot()).toEqual(reader.parse(entry, { path: "unused" }));
   expect(live.snapshot()[0]?.parts).toEqual([{ kind: "text", text: "Answer", phase: "final_answer" }]);
-  expect(driverApprovals.map(adapter => adapter.kind).sort()).toEqual(["claude", "cmd", "copilot", "omo", "omp", "pi"]);
+  expect(driverApprovals.map(adapter => adapter.kind).sort()).toEqual(["claude", "omo", "omp", "pi"]);
   for (const hook of driverApprovals) expect(agentDriver(hook.kind).approval).toBe(hook);
 });
 
 it("exposes only implemented operations and keeps unsupported sends off native channels", () => {
   for (const name of SUPPORTED_AGENT_KINDS) {
-    const driver = agentDriver(name);
-    expect([driver.stream, driver.page].filter(Boolean).length, name).toBe(name === "letta" ? 0 : 1);
+    const driver = agentDriver(name), unread = ["letta", "devin", "gjc", "kimi", "muse", "gemini"].includes(name);
+    expect([driver.stream, driver.page].filter(Boolean).length, name).toBe(unread ? 0 : 1);
     expect(Boolean(driver.model), name).toBe(["claude", "codex", "pi", "omo", "agy"].includes(name));
   }
   for (const name of ["constructor", "__proto__", "toString", "other", "letta", "prime-agent"]) {
@@ -184,10 +184,10 @@ it("binds native prompts to the owning reader and keeps inactive pickers out of 
   const approval = codexPrompt.parse(screen, null, true, [], null, false);
   expect(approval?.responder).toBe("codex-approval");
   expect(approval && codexPrompt.live?.answer(pane.pane_id, approval, { pane_id: pane.pane_id, prompt_id: approval.id })).toBeNull();
-  expect(agentDriver("copilot").prompt.reads("idle")).toBe(false);
-  expect(agentDriver("copilot").prompt.reads("blocked")).toBe(true);
-  expect(agentDriver("kiro").prompt.owns?.("fallback-menu")).toBe(false);
-  expect(agentDriver("kiro").prompt.owns?.("kiro-approval")).toBe(true);
+  expect(agentDriver("dsh-tui").prompt.reads("idle")).toBe(false);
+  expect(agentDriver("dsh-tui").prompt.reads("blocked")).toBe(true);
+  expect(agentDriver("agy").prompt.owns?.("fallback-menu")).toBe(false);
+  expect(agentDriver("agy").prompt.owns?.("agy-approval")).toBe(true);
 });
 
 it.skipIf(process.platform === "win32")("locates only the installed agent's declared model probe", async () => {

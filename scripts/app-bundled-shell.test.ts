@@ -6,7 +6,7 @@ import { dirname, join, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { appShell, carried, indexAssets, packShell, provenanceOf, releaseTag, SHELL_ASSETS, shellSource, unpackRelease } from "../apps/mobile/scripts/bundled-shell.ts";
 import { writeNativeOrigin } from "../apps/mobile/scripts/hosted-origin.ts";
-import { FILES_CACHE as CLIENT_FILES_CACHE } from "../apps/web/src/lib/shellMode.ts";
+import { FILES_CACHE as CLIENT_FILES_CACHE } from "../apps/web/bridge/lib/shellMode.ts";
 import { RENDER_PATH } from "../packages/protocol/render-host.ts";
 import { shellPoliciesOf } from "../packages/protocol/web-policy.ts";
 import { SHELL_META, shellHeaders, shellPolicies } from "./shell-build.ts";
@@ -245,6 +245,12 @@ describe("the bundled shell's boot page", () => {
     for (let turn = 0; turn < 200 && replaced.length === 0; turn++) await Promise.resolve();
     return { replaced, posted, deleted, unregistered };
   }
+
+  it("is heard by a listener that stays: as one was taken away, WebView crashed at one first start in three, and the app with it", () => {
+    const sources = join(app, "android/app/src/main/java"), read = (file: string) => readFileSync(join(sources, file), "utf8"), all = readdirSync(sources, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".java"));
+    expect(all.some((file) => read(file).includes('addWebMessageListener(view, "OvisBoot"'))).toBe(true);
+    expect(all.filter((file) => read(file).includes("removeWebMessageListener("))).toEqual([]);
+  });
 
   const encoded = (text: string) => encodeURIComponent(text);
 

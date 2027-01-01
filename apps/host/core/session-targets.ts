@@ -8,7 +8,7 @@
  */
 import { OVIS_CLAUDE_SOURCE, sessionBinding, type TargetRefusal } from "../../../packages/protocol/live-session.ts";
 import type { SessionSnapshot } from "../../../packages/protocol/protocol.ts";
-import { claudeSelectionCurrent, selectedClaudePane } from "../agents/claude/claude-selection.ts";
+import { claudeSelectionCurrent, currentClaudePane } from "../agents/claude/claude-selection.ts";
 import { piBinding, piTarget } from "./pi-target.ts";
 import { agyBinding, agySelection } from "../panes/agy-selection.ts";
 import { parseVersion } from "../../../packages/protocol/agent-catalog.ts";
@@ -26,7 +26,7 @@ export async function confirmedTargets(snapshot: SessionSnapshot): Promise<Recor
     if (pane.agent === "agy") return local ? { pane, agy: await agySelection(pane.pane_id).catch(() => null) } : null;
     if (pane.agent === "pi") return local ? { pane, pi: (await piTarget(pane.pane_id)).seen } : null;
     // the reported session is dropped first: only this host's own look at the process in front names one here
-    if (pane.agent === "claude") return { pane, claude: await selectedClaudePane({ ...pane, agent_session: null }).catch(() => null) };
+    if (pane.agent === "claude") return { pane, claude: await currentClaudePane({ ...pane, agent_session: null }).catch(() => null) };
     return null;
   }));
   const targets: [string, string][] = [];
@@ -46,36 +46,58 @@ const WINDOWS_CODEX: TargetRefusal = {
   message: "Ovis cannot confirm on Windows which conversation this Codex terminal shows, so it offers no target for it. Check the conversation in Terminal before sending.",
 };
 
+/** Chat shows this conversation and cannot send to it: what agy-windows-reading.ts proves is enough to read, never to type. */
+const READ_ONLY_ON_WINDOWS: ReadonlyMap<string | null | undefined, TargetRefusal> = new Map([["agy", {
+  code: "platform_unsupported",
+  message: "Ovis can only read an Antigravity conversation on Windows: it cannot confirm which one this terminal takes input for, so it offers no target for it. Send from Terminal.",
+}]]);
+
 const CODEX_OFF: TargetRefusal = {
   code: "codex_target_off",
   message: `Ovis on herdr-core confirms a Codex conversation only when its host runs with OVIS_CODEX_SHELL=1 and Codex is ${CODEX_SERVER_RANGE}. Set it, restart Ovis and open Codex in a new tab. Until then use Terminal.`,
 };
 
-/** Herdr's Codex hook runs with the first turn (codex-rs core/src/session/turn.rs at rust-v0.179.0), not when Codex opens. */
-export const CODEX_FIRST_PROMPT = "codex_first_prompt";
-const CODEX_UNNAMED: TargetRefusal = {
-  code: CODEX_FIRST_PROMPT,
-  message: "On Herdr, Codex names its conversation only with its first prompt, and only with Herdr's Codex integration (`herdr integration install codex`, then review its hook in Codex). Send the first message in Terminal.",
+/**
+ * A bound send reaches a Codex only through the app server Ovis starts for it (composer.ts, codex-servers.ts), and Herdr
+ * starts only the agent's own command. Its integration names the conversation from the first prompt on, which changes nothing here.
+ */
+const CODEX_ON_HERDR: TargetRefusal = {
+  code: "codex_herdr_unsupported",
+  message: "On Herdr, Codex takes no task or bound message from Ovis, also not after a first message or with Herdr's Codex integration. Use another agent, such as Claude Code, or write to Codex in Terminal.",
 };
 
 /**
- * Why a local Codex pane has no target, by pane ID. On herdr-core a Codex conversation is confirmed only through the private
- * app server its shell launches it on (codex-servers.ts), which the host must opt in to and which needs a POSIX shell, a Unix
- * socket and a folder only this account owns: none of these exists on Windows. Herdr is told it by its own Codex hook.
+ * Why no task can ever reach a local Codex on this host, which is known before one is opened. On herdr-core a Codex
+ * conversation is confirmed only through the private app server its shell launches it on (codex-servers.ts), which the
+ * host must opt in to and which needs a POSIX shell, a Unix socket and a folder only this account owns: none of these
+ * exists on Windows. OVIS_CODEX_APP_SERVER=1 alone starts that server without the viewer that tells which conversation the
+ * terminal shows (codex-shell.ts), so Chat can send there and a task cannot.
  */
+export function codexHostRefusal(platform: NodeJS.Platform = process.platform, runtime: RuntimeCapabilities = capabilities(),
+  optedIn = process.env["OVIS_CODEX_SHELL"]): TargetRefusal | null {
+  return platform === "win32" ? WINDOWS_CODEX : runtime.runtime === "herdr" ? CODEX_ON_HERDR : optedIn === "1" ? null : CODEX_OFF;
+}
+
+/** Why a local Codex pane has no target (codexHostRefusal), and on Windows an Antigravity pane, by pane ID. */
 export function targetRefusals(snapshot: SessionSnapshot, platform: NodeJS.Platform = process.platform,
   runtime: RuntimeCapabilities = capabilities(), optedIn = process.env["OVIS_CODEX_SHELL"]): Record<string, TargetRefusal> {
   // a machine bridge's panes run on the other PC, whose platform and settings are not this one's
   if (process.env["OVIS_HC_MACHINE"]) return {};
-  const refusal = platform === "win32" ? WINDOWS_CODEX : runtime.runtime === "herdr" ? CODEX_UNNAMED : optedIn === "1" ? null : CODEX_OFF;
-  if (refusal === null) return {};
-  return Object.fromEntries(snapshot.panes
-    .filter((pane) => pane.agent === "codex" && sessionBinding(pane, snapshot.herdr_lifetime) === null)
-    .map((pane) => [pane.pane_id, refusal]));
+  const refusal = codexHostRefusal(platform, runtime, optedIn);
+  return Object.fromEntries(snapshot.panes.flatMap((pane): [string, TargetRefusal][] => {
+    // whatever session was reported for it: only this host's own look makes an Antigravity target (confirmedTargets)
+    const readOnly = platform === "win32" ? READ_ONLY_ON_WINDOWS.get(pane.agent) : undefined;
+    if (readOnly) return [[pane.pane_id, readOnly]];
+    return refusal !== null && pane.agent === "codex" && sessionBinding(pane, snapshot.herdr_lifetime) === null ? [[pane.pane_id, refusal]] : [];
+  }));
 }
 
-/** Why the Codex whose start screen this is can never get a target on herdr-core: its version, as its own header names it. */
-export function codexVersionRefusal(screen: string): TargetRefusal | null {
+/**
+ * Why the Codex whose start screen this is can never get a target on herdr-core: its version, as its own header names it.
+ * On herdr no version is refused: there Codex's own hook names the conversation, not the app server.
+ */
+export function codexVersionRefusal(screen: string, runtime: RuntimeCapabilities = capabilities()): TargetRefusal | null {
+  if (!runtime.launcher) return null;
   const version = parseVersion([...screen.matchAll(/OpenAI Codex \(v([^)\s]+)\)/g)].at(-1)?.[1] ?? "");
   if (version === null || supportsCodexServer(version)) return null;
   return { code: "codex_version_unsupported",

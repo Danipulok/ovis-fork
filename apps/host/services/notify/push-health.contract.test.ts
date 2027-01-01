@@ -1,7 +1,8 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { names } from "../../../../packages/api/lib/outside.ts";
 import type { PushSubscriptionStatus } from "../../../../packages/protocol/protocol.ts";
 import { DEVICE_COOKIE } from "../access/auth.ts";
 import { DeviceStore } from "../access/devices.ts";
@@ -164,4 +165,51 @@ it("never lets a watching device clear another owner's retired endpoint and regi
     expect(takeover.status).toBe(410);
     expect(await takeover.json()).toMatchObject({ error: { code: "subscription_gone" } });
   } finally { await victim.stop(); await server.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("keeps a driving pairing's alerts from the watch-only pairing of the same phone app", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ovis-device-one-phone-"));
+  const devices = new DeviceStore(root);
+  const pair = (role: "drive" | "watch") => {
+    const paired = devices.pair(devices.startPairing().code, role, role)!;
+    devices.match(paired.token);
+    return { id: paired.device.id, headers: { ...guard, cookie: `${DEVICE_COOKIE}=${paired.token}` } };
+  };
+  const [drive, watch] = [pair("drive"), pair("watch")];
+  const server = createServer({ port: 0, stateDir: root, token: "test-one-phone", tailscaleOwner: null, machines: false, pushLoopbackHttp: true });
+  const fake = await startFakePushService();
+  try {
+    const at = (name: string) => ({ ...fake.subscription, endpoint: `${new URL(fake.subscription.endpoint).origin}/v1/push/${name}` });
+    const send = async (headers: Record<string, string>, method: string, body: unknown) =>
+      (await fetch(`http://127.0.0.1:${server.port}/api/push/subscribe`, { method, headers, body: JSON.stringify(body) })).status;
+    const stored = () => (JSON.parse(readFileSync(join(root, "push-subscriptions.json"), "utf8")) as { device_id: string; alerts: { done: string } }[])
+      .map(({ device_id, alerts }) => [device_id, alerts.done]);
+    expect(await send(drive.headers, "POST", { subscription: at("drive"), alerts: { input: true, done: "always" } })).toBe(204);
+    expect(await send(watch.headers, "POST", { subscription: at("watch"), alerts: { input: false, done: "off" } })).toBe(204);
+    expect(stored()).toEqual([[drive.id, "always"], [watch.id, "off"]]);
+    expect(await send(watch.headers, "DELETE", { endpoint: at("watch").endpoint })).toBe(204);
+    expect(stored()).toEqual([[drive.id, "always"]]);
+  } finally { await fake.stop(); await server.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("knocks on no door of its own network for a watching device whose name leads there", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-push-inside-"));
+  const store = new DeviceStore(root);
+  const watch = store.pair(store.startPairing().code, "Watch", "watch")!;
+  store.match(watch.token);
+  const server = createServer({ port: 0, stateDir: root, token: "test-push-inside", tailscaleOwner: null, machines: false });
+  const base = `http://127.0.0.1:${server.port}`, fake = await startFakePushService();
+  const named = spyOn(names, "resolve").mockResolvedValue([{ address: "127.0.0.1", family: 4 }]);
+  try {
+    const headers = { ...guard, cookie: `${DEVICE_COOKIE}=${watch.token}; ${DEVICE_COOKIE}=planted` };
+    const subscribe = async (endpoint: string) => (await fetch(`${base}/api/push/subscribe`, { method: "POST", headers, body: JSON.stringify({ subscription: { ...fake.subscription, endpoint } }) })).status;
+    expect(await subscribe("https://127.0.0.1/admin")).toBe(400);
+    const endpoint = `https://push.example:${new URL(fake.subscription.endpoint).port}/admin`;
+    expect(await subscribe(endpoint)).toBe(204);
+    const sent = await fetch(`${base}/api/push/test`, { method: "POST", headers: { ...guard, authorization: "Bearer test-push-inside" }, body: JSON.stringify({ endpoint }) });
+    // the token's owner is not that device's: only its own service sends to it
+    expect(sent.status).toBe(404);
+    expect(await server.context.services.core.push.sendTest(endpoint)).toEqual({ ok: false, status: null, gone: false });
+    expect([named.mock.calls, fake.tries]).toEqual([[["push.example"]], 0]);
+  } finally { named.mockRestore(); await fake.stop(); await server.stop(); rmSync(root, { recursive: true, force: true }); }
 });

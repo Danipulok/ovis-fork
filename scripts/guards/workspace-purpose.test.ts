@@ -7,11 +7,17 @@ import { scanWorkspaceBatch } from "../workspace-imports.ts";
 /**
  * Each workspace says in one line why it is a package of its own (`purpose` in its package.json). A shared package
  * under packages/ earns that by being imported from at least two other workspaces (tests included): one with a single
- * importer belongs inside it.
+ * importer belongs inside it, unless FEWER_IMPORTERS names it.
  */
 const repo = join(import.meta.dir, "../..");
 type Manifest = { name: string; purpose?: unknown };
 const MIN_IMPORTERS = 2;
+/**
+ * packages that stay apart with fewer: the terminal engine, a wasm build with a wrapper and tests of its own, has one
+ * importing workspace, and the browser terminal none, as the client (next/) that draws with it is no workspace
+ */
+const FEWER_IMPORTERS: ReadonlyMap<string, number> = new Map([["packages/ghostty-wasm", 1], ["packages/terminal", 0]]);
+const importersNeeded = (dir: string): number => FEWER_IMPORTERS.get(dir) ?? MIN_IMPORTERS;
 const ONE_LINE = /^[^\r\n\u2028\u2029]+$/;
 
 function purposeProblems(workspaces: ReadonlyMap<string, Manifest>, importers: ReadonlyMap<string, ReadonlySet<string>>): string[] {
@@ -23,7 +29,7 @@ function purposeProblems(workspaces: ReadonlyMap<string, Manifest>, importers: R
     }
     if (!dir.startsWith("packages/")) continue;
     const users = [...(importers.get(dir) ?? [])].sort();
-    if (users.length < MIN_IMPORTERS) {
+    if (users.length < importersNeeded(dir)) {
       problems.push(`${dir} is a shared package that ${users.length ? `only ${users[0]}` : "no other workspace"} imports. Fix: move it into the workspace that uses it, or import it where a second one needs it`);
     }
   }
@@ -37,7 +43,8 @@ function workspaceImporters(dirs: readonly string[]): Map<string, Set<string>> {
   const dirOf = new Map([...workspaces].map(([dir, manifest]) => [manifest.name, dir]));
   const owner = (path: string) => dirs.find((dir) => path === dir || path.startsWith(`${dir}/`));
   const importers = new Map<string, Set<string>>();
-  const pending = new Set(dirs.filter((dir) => dir.startsWith("packages/")));
+  // one that needs none would never leave it, and every file would be parsed for that
+  const pending = new Set(dirs.filter((dir) => dir.startsWith("packages/") && importersNeeded(dir) > 0));
   const scan = (batch: string[]) => {
     for (const { file, target } of scanWorkspaceBatch(batch, dirOf)) {
       const from = owner(file);
@@ -45,7 +52,7 @@ function workspaceImporters(dirs: readonly string[]): Map<string, Set<string>> {
       if (from === undefined || to === undefined || from === to) continue;
       const users = importers.get(to) ?? new Set<string>();
       importers.set(to, users.add(from));
-      if (users.size >= MIN_IMPORTERS) pending.delete(to);
+      if (users.size >= importersNeeded(to)) pending.delete(to);
     }
   };
   // Look first where a package is named directly. Only parsed imports count. Escaped names

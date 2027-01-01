@@ -1,26 +1,28 @@
 /**
- * Anonymous install and update counts (server/telemetry.ts). On by default after a one-time
+ * Anonymous install and update counts (apps/host/services/telemetry.ts). On by default after a one-time
  * notice in the app; nothing is sent before that notice was shown (and a grace period after it,
- * server/telemetry.ts NOTICE_GRACE_MS), and nothing between an install and an update. An event
- * also carries the browser's latest allowlisted settings snapshot; no raw user-entered values or
+ * NOTICE_GRACE_MS), and nothing between an install and an update. An event
+ * also carries the allowlisted settings snapshot that the screens before 0.6 told last; no raw user-entered values or
  * account identifiers are included. Once per UTC day a browser visits, a separate active message
  * (POST /v1/active on the receiver) names the install and the kinds of coding agents running, from
  * TELEMETRY_HARNESSES only, and the day's usage (TelemetryUsage): kinds of screen, ways in, counts, the panes of each kind
  * of agent by who started them with their versions, and the answers by the way they went.
  * Once a UTC day has ended, a counts message (POST /v1/counts on the receiver, TelemetryCounts) says how
- * often that day's fixed controls were used, from TELEMETRY_COUNTERS only, each as a bucket.
+ * often that day's controls and features were used, by fixed names only, each as a bucket, and a settings message
+ * (POST /v1/settings, telemetry-settings.ts) which settings were changed and whether they stayed so.
  *
  *  GET  /api/telemetry  -> TelemetryStatus, no-store
  *  POST /api/telemetry  { enabled?: boolean, notice_seen?: true, notice_version?: number, settings?: TelemetrySettings } -> TelemetryStatus
  *       (same-origin, `x-herdr-update: 1`)
- *       The server accepts notice_seen only with notice_version === NOTICE_VERSION (shared/telemetry-notice.ts).
+ *       The server accepts notice_seen only with notice_version === NOTICE_VERSION (telemetry-notice.ts).
  *
  * A server that sends nothing (tests, a remote PC's bridge, an older server) answers 404 to
  * both, and the app shows neither the notice nor the switch.
  */
 
-export type TelemetryEventName = "install" | "update";
+import type { TelemetrySettingsUse } from "./telemetry-settings.ts";
 
+export type TelemetryEventName = "install" | "update";
 
 /**
  * Every theme id a snapshot may name: the three original palettes, the app's Codex theme and
@@ -35,8 +37,8 @@ export type TelemetryThemeId = typeof TELEMETRY_THEME_IDS[number];
 
 /**
  * Current setting values safe to report. Only finite enums, booleans and bounded numbers are
- * represented; user-entered strings and account identifiers are summarized or omitted by the
- * browser producer in src/lib/settings.ts.
+ * represented; user-entered strings and account identifiers are summarized or omitted. The screens before 0.6 told it;
+ * those of now tell what was changed (telemetry-settings.ts).
  */
 export interface TelemetrySettings {
   terminalInputMode: "auto" | "line" | "direct";
@@ -235,10 +237,10 @@ export function telemetryHarnesses(value: unknown): TelemetryHarness[] | null {
 }
 
 /**
- * The kind of screen a visit opened the app on (src/lib/telemetrySurface.ts): the iOS, Android and
- * Mac apps, an installed web app on a phone or a computer, or a browser tab on either.
+ * The kind of screen a visit opened the app on (apps/web/client/count.tsx): the desktop app, the iOS and
+ * Android apps, the Mac app from before the desktop app, an installed web app on a phone or a computer, or a browser tab on either.
  */
-export const TELEMETRY_SURFACES = ["android-app", "browser", "ios-app", "mac-app", "mobile-browser", "mobile-pwa", "pwa"] as const;
+export const TELEMETRY_SURFACES = ["android-app", "browser", "desktop-app", "ios-app", "mac-app", "mobile-browser", "mobile-pwa", "pwa"] as const;
 export type TelemetrySurface = typeof TELEMETRY_SURFACES[number];
 
 /**
@@ -286,7 +288,8 @@ export interface TelemetryAgentDay {
 }
 
 /**
- * One day's use of the app on this install: which kinds of screen opened it and how they reached
+ * One day's use of the app on this install: which kinds of screen opened the screens of 0.6 (`next_surfaces`, absent from
+ * an older app) and those before them (`surfaces`), and how they reached
  * the server (sorted, no repeats), how many prompt answers went from it to an agent, how many pane
  * alerts reached a device, and how many of those were tapped. Counts only: never which pane, agent,
  * device or time. A newer app adds `agents` (each kind of agent seen that day, TelemetryAgentDay) and
@@ -301,12 +304,14 @@ export interface TelemetryUsage {
   alerts_opened: number;
   agents?: Partial<Record<TelemetryHarness, TelemetryAgentDay>>;
   answers?: Partial<Record<TelemetryAnswerWay, TelemetryBucket>>;
+  /** a receiver deployed before it refuses it, so the Worker goes out first */
+  next_surfaces?: TelemetrySurface[];
 }
 
 export type TelemetryUsageCount = "prompt_answers" | "alerts_delivered" | "alerts_opened";
 
 export function emptyUsage(): TelemetryUsage {
-  return { surfaces: [], ingress: [], prompt_answers: 0, alerts_delivered: 0, alerts_opened: 0, agents: {}, answers: {} };
+  return { surfaces: [], ingress: [], prompt_answers: 0, alerts_delivered: 0, alerts_opened: 0, agents: {}, answers: {}, next_surfaces: [] };
 }
 
 /** A sorted, duplicate-free array of `choices` values, or null. Empty is valid. */
@@ -326,7 +331,7 @@ export function telemetrySurface(value: unknown): TelemetrySurface | null {
 }
 
 const USAGE_KEYS = ["surfaces", "ingress", "prompt_answers", "alerts_delivered", "alerts_opened"];
-const USAGE_KEY_SETS = [USAGE_KEYS, [...USAGE_KEYS, "agents", "answers"]];
+const USAGE_KEY_SETS = [USAGE_KEYS, [...USAGE_KEYS, "agents", "answers"], [...USAGE_KEYS, "agents", "answers", "next_surfaces"]];
 
 /** A plain object whose own keys are all strings from `choices` (none may be left out), or null. */
 function choiceRecord(choices: readonly string[], value: unknown): Record<string, unknown> | null {
@@ -387,7 +392,9 @@ export function telemetryUsage(value: unknown): TelemetryUsage | null {
   const usage: TelemetryUsage = { surfaces, ingress, prompt_answers: record["prompt_answers"] as number, alerts_delivered: record["alerts_delivered"] as number, alerts_opened: record["alerts_opened"] as number };
   if (expected.length === USAGE_KEYS.length) return usage;
   const agents = usageAgents(record["agents"], record["answers"]);
-  return agents && { ...usage, ...agents };
+  if (!agents || !expected.includes("next_surfaces")) return agents && { ...usage, ...agents };
+  const next_surfaces = sortedChoices(TELEMETRY_SURFACES, record["next_surfaces"]);
+  return next_surfaces && { ...usage, ...agents, next_surfaces };
 }
 
 /** the agents and answers as text in one order, missing ones as none */
@@ -398,7 +405,7 @@ const agentsText = (usage: TelemetryUsage): string => JSON.stringify([
 
 export function sameUsage(a: TelemetryUsage, b: TelemetryUsage): boolean {
   return a.prompt_answers === b.prompt_answers && a.alerts_delivered === b.alerts_delivered && a.alerts_opened === b.alerts_opened
-    && a.surfaces.join() === b.surfaces.join() && a.ingress.join() === b.ingress.join() && agentsText(a) === agentsText(b);
+    && a.surfaces.join() === b.surfaces.join() && a.ingress.join() === b.ingress.join() && (a.next_surfaces ?? []).join() === (b.next_surfaces ?? []).join() && agentsText(a) === agentsText(b);
 }
 
 /** One install's activity for one UTC day, exactly as sent to /v1/active. `day` is the UTC date (YYYY-MM-DD) of the browser visit, not of delivery. */
@@ -421,71 +428,34 @@ export interface TelemetryActive {
 export const ACTIVE_LATE_DAYS = 2;
 
 /**
- * The kind of pane a chat/terminal switch was made on: the pane's agent (TELEMETRY_HARNESSES), or
- * `shell` for a pane with none.
+ * What an agent, a script or the server itself did on this PC, whether a page was open or not (the `host` side of a day,
+ * apps/host/services/telemetry-host-use.ts): requests of `ovis sdk call`, of another SDK program and of an MCP tool, tasks
+ * between agents, an agent's use of a browser panel, a page opened over the home network's HTTPS or on a device that may
+ * only watch, whose page tells no count itself, and the messages that waited in Ovis's queue and how they ended.
  */
-export const TELEMETRY_VIEW_KINDS = [...TELEMETRY_HARNESSES, "shell"] as const;
-export type TelemetryViewKind = typeof TELEMETRY_VIEW_KINDS[number];
-/** Where a chat/terminal switch was asked for: the header's Chat/Terminal buttons, a pane's own control (a split half's lens, the chat's Open terminal), the shortcut, or the command palette. */
-export const TELEMETRY_VIEW_SOURCES = ["header", "pane", "shortcut", "palette"] as const;
-export type TelemetryViewSource = typeof TELEMETRY_VIEW_SOURCES[number];
-/** Actions the app offers in more than one way, counted by the way each was taken (TELEMETRY_ACTION_SOURCES). */
-export const TELEMETRY_ACTIONS = ["close_pane", "files", "inbox", "new_tab", "new_workspace", "settings", "sidebar", "split"] as const;
-export type TelemetryAction = typeof TELEMETRY_ACTIONS[number];
-export const TELEMETRY_ACTION_SOURCES = ["button", "menu", "palette", "shortcut"] as const;
-export type TelemetryActionSource = typeof TELEMETRY_ACTION_SOURCES[number];
-
-/** How a PC was successfully opened; a refused attempt is not itself an open. */
-export const TELEMETRY_OPEN_WAYS = ["account_key", "saved_pairing", "saved_fallback", "join"] as const;
-export type TelemetryOpenWay = typeof TELEMETRY_OPEN_WAYS[number];
-
-/** Counters with no dimension: a chat send, the composer's buttons and the agent inbox's controls. */
-const TELEMETRY_PLAIN_COUNTERS = [
-  "chat_send",
-  "composer_attach", "composer_hold", "composer_paste_send", "composer_quick_reply", "composer_slash", "composer_stop", "composer_suggestion", "composer_voice",
-  "inbox_enter", "inbox_filter", "inbox_leave", "inbox_open", "inbox_rail_alerts", "inbox_rail_inbox", "inbox_rail_pcs", "inbox_rail_settings", "inbox_rail_waiting", "inbox_search",
+export const TELEMETRY_HOST_COUNTERS = [
+  "agent_ask", "browser_agent_act", "browser_agent_open", "browser_agent_start", "browser_agent_tool", "lan_https", "mcp_call", "pc_job",
+  "queue_sent", "queue_stuck", "queue_unsure", "queue_wait", "queue_withdrawn", "sdk_call", "sdk_program", "task_delegate", "task_report", "task_start", "watching_open",
 ] as const;
 
-export type TelemetryCounter =
-  | typeof TELEMETRY_PLAIN_COUNTERS[number]
-  | `view_${"chat" | "terminal"}_${TelemetryViewKind}`
-  | `view_${"chat" | "terminal"}_by_${TelemetryViewSource}`
-  | `${TelemetryAction}_by_${TelemetryActionSource}`
-  | `open_by_${TelemetryOpenWay}`;
+export type TelemetryHostCounter = typeof TELEMETRY_HOST_COUNTERS[number];
 
 /**
- * Every name a day's counts may hold, sorted: fixed words, and the switch names made from
- * TELEMETRY_HARNESSES (a new harness adds two), so the Worker's copy only changes with a deploy; the
- * Worker drops any other name and keeps the rest.
- * A switch is counted twice, once under the pane's kind and once under the way it was asked for,
- * never as their combination.
+ * A name in the counts: of something that was used, or that stood there to be seen. Which there are is written where they are
+ * counted: those of the screens in packages/wire/counted.ts, those of the PC itself above. A PC keeps no other of them and so sends no
+ * other (apps/host/services/next-counts.ts). Whoever receives them takes each that is written as a name is: a
+ * control that comes or goes is no change of the Worker, and the names of older apps need no list.
  */
-export const TELEMETRY_COUNTERS: readonly TelemetryCounter[] = ([
-  ...TELEMETRY_PLAIN_COUNTERS,
-  ...(["chat", "terminal"] as const).flatMap((to) => [
-    ...TELEMETRY_VIEW_KINDS.map((kind) => `view_${to}_${kind}` as const),
-    ...TELEMETRY_VIEW_SOURCES.map((source) => `view_${to}_by_${source}` as const),
-  ]),
-  ...TELEMETRY_ACTIONS.flatMap((action) => TELEMETRY_ACTION_SOURCES.map((source) => `${action}_by_${source}` as const)),
-  ...TELEMETRY_OPEN_WAYS.map((way) => `open_by_${way}` as const),
-] satisfies TelemetryCounter[]).sort();
+const NAME = /^[a-z][A-Za-z0-9_-]{1,47}$/;
+export const isCountedName = (value: unknown): value is string => typeof value === "string" && NAME.test(value);
 
 /**
- * Controls that are not always drawn, each said once a day to have been shown, so a count of zero can
- * be told from a control nobody saw: the composer (with Attach and Send), its Stop, voice, Paste and send,
- * quick replies and suggestion; the header's and a pane's Chat/Terminal switch; and the agent inbox.
- */
-export const TELEMETRY_SHOWN = [
-  "composer", "composer_paste_send", "composer_quick_reply", "composer_stop", "composer_suggestion", "composer_voice",
-  "inbox", "view_switch_header", "view_switch_pane",
-] as const;
-export type TelemetryShown = typeof TELEMETRY_SHOWN[number];
-
-/**
- * Where the app was used: a window at most 640px wide (src/lib/sheets.ts SHEET_QUERY, where dialogs
- * are bottom sheets) is narrow, any other wide. One definition for every count.
+ * Where the app was used: a window at most 640px wide, where dialogs are bottom sheets, is narrow, any other wide. One
+ * definition for every count.
  */
 export type TelemetryWidth = "narrow" | "wide";
+/** The side of a day a count belongs to: the width of the page it was made in, on the screens of 0.6 (`next_`) or those before them, or `host` for what needs no page. */
+export type TelemetryCountSide = TelemetryWidth | `next_${TelemetryWidth}` | "host";
 
 /**
  * A day's count as it leaves the PC: 1 for 1-2, 2 for 3-9, 3 for 10-29, 4 for 30 or more. A name
@@ -498,16 +468,21 @@ export function countBucket(count: number): TelemetryBucket | 0 {
   return count < 3 ? 1 : count < 10 ? 2 : count < 30 ? 3 : 4;
 }
 
-/** One width's day: the bucket of each counter used, and the controls shown (both sorted). */
+/** One side's day, a width's or the `host`'s: the bucket of each thing used, and what was shown (both sorted). */
 export interface TelemetryWidthCounts {
-  counts: Partial<Record<TelemetryCounter, TelemetryBucket>>;
-  shown: TelemetryShown[];
+  counts: Record<string, TelemetryBucket>;
+  shown: string[];
 }
 
 /**
  * One install's use of the app's controls on one UTC day that has ended, sent once (POST /v1/counts).
  * `version` is the app's version that day. A width the app was not used at that day is null. The
- * kinds of agent, screen and way in of the day are in that day's active row, never in here.
+ * kinds of agent, screen and way in of the day are in that day's active row, never in here. `host` is what ran without a
+ * page (TELEMETRY_HOST_COUNTERS), empty when nothing did: a day without it was kept by an app older than its count, so
+ * what that day did not count is not known. `next_narrow` and `next_wide`, both or neither, are of the screens of 0.6, null
+ * where they were not opened and absent from an app older than them; `narrow` and `wide` of the ones before, which an app
+ * on a phone may still have.
+ * A receiver deployed before one of them existed refuses it and the PC keeps the day, so the Worker goes out first.
  */
 export interface TelemetryCounts {
   event: "counts";
@@ -516,16 +491,21 @@ export interface TelemetryCounts {
   version: string;
   narrow: TelemetryWidthCounts | null;
   wide: TelemetryWidthCounts | null;
+  host?: TelemetryWidthCounts;
+  next_narrow?: TelemetryWidthCounts | null;
+  next_wide?: TelemetryWidthCounts | null;
 }
 
 /** How many days back a counts message may name: it goes once its day has ended, so a PC off for a while still sends it. */
 export const COUNTS_LATE_DAYS = 14;
+/** The most a counts message may be: everything there is, used and shown at both widths and on the PC in one day, with room for more. */
+export const MAX_COUNTS_BYTES = 64 * 1024;
 
 /** What a browser tells the server it used, in one width, since it last told: counts to add and controls shown. */
 export interface TelemetryCountsChange {
   width: TelemetryWidth;
-  add: Partial<Record<TelemetryCounter, number>>;
-  shown: TelemetryShown[];
+  add: Record<string, number>;
+  shown: string[];
   /**
    * the counting generation (TelemetryStatus.counts_generation) the page last heard: every off begins a new one,
    * and a batch from an older one (another tab's, from before an off) is dropped
@@ -535,25 +515,21 @@ export interface TelemetryCountsChange {
   day?: string;
 }
 
-const isCounter = (name: string): name is TelemetryCounter => (TELEMETRY_COUNTERS as readonly string[]).includes(name);
-const isShown = (name: string): name is TelemetryShown => (TELEMETRY_SHOWN as readonly string[]).includes(name);
-
 function plainRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null ? value as Record<string, unknown> : null;
 }
 
-/** `value`'s names that are TELEMETRY_SHOWN, sorted and without repeats; null when it is not an array of strings. Unknown names (a newer app's) are dropped. */
-function shownNames(value: unknown): TelemetryShown[] | null {
+/** `value`'s names, sorted and without repeats; null when it is not an array of strings. What is no name is dropped. */
+function shownNames(value: unknown): string[] | null {
   if (!Array.isArray(value) || value.some((name) => typeof name !== "string")) return null;
-  return [...new Set((value as string[]).filter(isShown))].sort();
+  return [...new Set(value.filter(isCountedName))].sort();
 }
 
 /**
- * One width's counts as the receiver keeps them: names it knows with a bucket, and shown controls it
- * knows. A name it does not know (a newer app's) or a value that is not a bucket is dropped, the rest
- * kept; null when the shape is not one at all.
+ * One side's counts as the receiver keeps them: names with a bucket, and names of what was shown. What is no name or no
+ * bucket is dropped and the rest kept; null when the shape is not one at all.
  */
 export function telemetryWidthCounts(value: unknown): TelemetryWidthCounts | null {
   const record = plainRecord(value);
@@ -561,19 +537,18 @@ export function telemetryWidthCounts(value: unknown): TelemetryWidthCounts | nul
   const counts = plainRecord(record["counts"]);
   const shown = shownNames(record["shown"]);
   if (!counts || !shown) return null;
-  const clean: Partial<Record<TelemetryCounter, TelemetryBucket>> = {};
+  const clean: Record<string, TelemetryBucket> = {};
   for (const name of Object.keys(counts).sort()) {
     const bucket = counts[name];
-    if (isCounter(name) && (bucket === 1 || bucket === 2 || bucket === 3 || bucket === 4)) clean[name] = bucket;
+    if (isCountedName(name) && (bucket === 1 || bucket === 2 || bucket === 3 || bucket === 4)) clean[name] = bucket;
   }
   return { counts: clean, shown };
 }
 
 /**
- * A browser's counts change as the server takes it: known names with a whole count of 1 to
- * TELEMETRY_COUNT_MAX, known shown controls. Unknown names (a newer page's) are dropped; null when
- * the shape or the width is not one, or any count is not a whole count in range, known name or not:
- * that is no page's message.
+ * A browser's counts change as the server takes it: names with a whole count of 1 to TELEMETRY_COUNT_MAX, and names of what
+ * was shown. What is no name is dropped; null when the shape or the width is not one, or any count is not a whole
+ * count in range, a name's or not: that is no page's message.
  */
 export function telemetryCountsChange(value: unknown): TelemetryCountsChange | null {
   const record = plainRecord(value);
@@ -588,11 +563,11 @@ export function telemetryCountsChange(value: unknown): TelemetryCountsChange | n
   const add = plainRecord(record["add"]);
   const shown = shownNames(record["shown"]);
   if ((width !== "narrow" && width !== "wide") || !add || !shown) return null;
-  const clean: Partial<Record<TelemetryCounter, number>> = {};
+  const clean: Record<string, number> = {};
   const count = integerBetween(1, TELEMETRY_COUNT_MAX);
   for (const [name, value] of Object.entries(add)) {
     if (!count(value)) return null;
-    if (isCounter(name)) clean[name] = value as number;
+    if (isCountedName(name)) clean[name] = value as number;
   }
   return { width, add: clean, shown, ...(generation === undefined ? {} : { generation: generation as number }), ...(day === undefined ? {} : { day: day as string }) };
 }
@@ -634,4 +609,6 @@ export interface TelemetryStatus {
   counts?: TelemetryCounts;
   /** the counting generation a browser's batches name (TelemetryCountsChange.generation); absent where counts are off */
   counts_generation?: number;
+  /** where each changed setting stands so far, as it would be sent once the day has ended */
+  settings_use?: TelemetrySettingsUse;
 }

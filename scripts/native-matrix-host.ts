@@ -15,6 +15,7 @@ import { piAgentDir } from "../apps/host/integrations/pi-ask.ts";
 import type { TaskAgent } from "../packages/sdk/core.ts";
 import type { MatrixHost, Runtime, TaskMatrixPorts } from "./native-matrix.ts";
 import { corePids, stopTestCores } from "./test-hc.ts";
+import { quietPort } from "./quiet-port.ts";
 
 const repo = resolve(import.meta.dir, "..");
 /** What a worker's shell keeps of the operator's: who they are, their language, and where their agents sign in. */
@@ -50,16 +51,14 @@ export function hostEnv(runtime: Runtime, root: string, port: number, base: Reco
     XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: join(root, "run"),
     // a worker's `ovis sdk` reaches this host, never the one the person uses
     OVIS_URL: `http://127.0.0.1:${port}`,
+    OVIS_TERMINAL_COMMAND_DIR: join(root, "bin"),
     ...(runtime === "herdr" ? { HERDR_SOCKET_PATH: join(root, "run", "herdr.sock") }
       : { HC_SESSION: `matrix${process.pid}`, HC_SOCKET: join(root, "run", "hc.sock") }),
   };
 }
 
 function freePort(): number {
-  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const port = probe.port!;
-  void probe.stop(true);
-  return port;
+  return quietPort();
 }
 
 /** Whether `child` ended within `ms`, and before `stop`. */

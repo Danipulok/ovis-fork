@@ -1815,21 +1815,6 @@ describe("providers", () => {
     expect(requests.map(({ init }) => init.redirect)).toEqual(["error"]);
   });
 
-  it.each([
-    ["", false], ["?providers=codex,devin,future", true], ["?providers=codex,future", false], ["?providers=", false],
-  ] as const)("lists Devin in usage and sign-in discovery only when the client knows it (%s)", async (query, known) => {
-    signInDevin();
-    replies.set(DEVIN_STATUS, devinReply({ overageBalanceMicros: 1_000_000 }));
-    const ctx = context("linux");
-    const service = new UsageService(ctx, only("devin"));
-    const login = new UsageLoginService(home, { PATH: "" }, ctx);
-    const url = new URL(`http://localhost/api/usage${query}`);
-    const report: UsageReport = await (await handleUsageRequest(new Request(url), url, service)).json();
-    const discovery: { providers: { id: string }[] } = await (await login.handle(new Request(`http://localhost/api/usage/login${query}`))).json();
-    expect({ usage: report.providers.map(({ id }) => id), discovery: discovery.providers.some(({ id }) => id === "devin") })
-      .toEqual({ usage: known ? ["devin"] : [], discovery: known });
-  });
-
   it("shows Devin's daily share as the weekly one on a plan that hides it, without its own reset", async () => {
     signInDevin();
     replies.set(DEVIN_STATUS, devinReply({
@@ -1924,6 +1909,21 @@ describe("providers", () => {
     const [usage] = (await new UsageService(context("linux"), only("devin")).report()).providers;
     expect(usage).toMatchObject({ id: "devin", problem: "expired", windows: [] });
   });
+
+  it.each([
+    ["", true], ["?providers=codex,opencode,future", true], ["?providers=codex,future", false], ["?providers=", false],
+  ] as const)("lists OpenCode in usage and sign-in discovery unless the client names its providers without it (%s)", async (query, known) => {
+    write(join(home, ".local", "share", "opencode", "auth.json"), { "opencode-go": { type: "api", key: "oc_sk_test" } });
+    replies.set("https://opencode.ai/zen/go/v1/usage", { body: { usage: { weekly: { percent: 8 } } } });
+    const ctx = context("linux");
+    const service = new UsageService(ctx, only("opencode"));
+    const login = new UsageLoginService(home, { PATH: "" }, ctx);
+    const url = new URL(`http://localhost/api/usage${query}`);
+    const report: UsageReport = await (await handleUsageRequest(new Request(url), url, service)).json();
+    const discovery: { providers: { id: string }[] } = await (await login.handle(new Request(`http://localhost/api/usage/login${query}`))).json();
+    expect({ usage: report.providers.map(({ id }) => id), discovery: discovery.providers.some(({ id }) => id === "opencode") })
+      .toEqual({ usage: known ? ["opencode"] : [], discovery: known });
+  });
 });
 
 it.skipIf(process.platform === "win32")("runs Antigravity usage from an absolute PATH and stops its command at the deadline", async () => {
@@ -1969,6 +1969,32 @@ it.skipIf(process.platform === "win32")("runs Antigravity usage from the catalog
   const output = await new Response(child.stdout).json();
   expect(await child.exited).toBe(0);
   expect(output).toBe("installed outside PATH");
+});
+
+it.skipIf(process.platform === "win32")("finds a CLI that this server's PATH lacks: where its installer puts it, and where the person's shell looks", async () => {
+  const stub = (file: string): string => { write(file, "#!/bin/sh\n"); chmodSync(file, 0o700); return file; };
+  const claude = stub(join(home, ".local", "bin", "claude"));
+  const codex = stub(join(home, "of the shell", "codex"));
+  // of Cursor's two names another program may have the first
+  stub(join(home, "of the shell", "agent"));
+  const cursor = stub(join(home, "of the shell", "cursor-agent"));
+  const shell = join(home, "shell");
+  write(shell, `#!/bin/sh\nPATH="${join(home, "of the shell")}:/usr/bin:/bin"; export PATH\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c "$1"\n`);
+  chmodSync(shell, 0o700);
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { systemUsageContext } from ${JSON.stringify(join(import.meta.dir, "usage-system.ts"))};
+    const ctx = systemUsageContext();
+    console.log(JSON.stringify(await Promise.all(["claude", "codex", "cursor-agent", "grok", "agent"].map((command) => ctx.find(command)))));
+  `], {
+    cwd: home, env: { PATH: join(home, "empty-path"), HOME: home, SHELL: shell },
+    stdin: "ignore", stdout: "pipe", stderr: "inherit",
+  });
+  const [first, second, third, ...none]: ({ executable: string; path: string } | null)[] = await new Response(child.stdout).json();
+  expect(await child.exited).toBe(0);
+  expect([first?.executable, second?.executable, third?.executable, none]).toEqual([claude, codex, cursor, [null, null]]);
+  // its own folder comes first, and what its shell knows is there too
+  expect(second?.path.split(delimiter)).toContain("/usr/bin");
+  expect(first?.path.split(delimiter)[0]).toBe(join(home, ".local", "bin"));
 });
 
 it.skipIf(process.platform === "win32")("reads Antigravity limits through the installed CLI's usage subcommand", async () => {
@@ -2541,7 +2567,7 @@ describe("accounts across reads (review fixes)", () => {
         .run(rowId, "Work", JSON.stringify({ type: "oauth", access: token, expires: NOW + HOUR, metadata }));
       db.close();
     };
-    const { isSharedUsageKey, isPeerDiscoverableUsageKey } = await import("../../../../packages/protocol/usage.ts");
+    const { isSharedUsageKey } = await import("../../../../packages/protocol/usage.ts");
     replies.set("https://opencode.ai/zen/go/v1/usage", { body: { usage: { weekly: { percent: 15 } } } });
 
     // Member 1: orgID present, accountID missing -> MUST be place-scoped (`opencode@...`), never shared `opencode:wrk_1`
@@ -2551,7 +2577,6 @@ describe("accounts across reads (review fixes)", () => {
     expect(alice?.key).toMatch(/^opencode@[0-9a-f]{12}$/);
     expect(alice?.account).toBe("alice@example.com");
     expect(isSharedUsageKey(alice!)).toBe(false);
-    expect(isPeerDiscoverableUsageKey(alice!)).toBe(false);
     expect(svc1.legacyAliases().get(alice!.key)).toBe("opencode:wrk_1");
 
     // Member 2: different email, same orgID, accountID missing -> also place-scoped & non-shared
@@ -2560,7 +2585,6 @@ describe("accounts across reads (review fixes)", () => {
     const [bob] = (await svc2.report()).providers;
     expect(bob?.key).toMatch(/^opencode@[0-9a-f]{12}$/);
     expect(isSharedUsageKey(bob!)).toBe(false);
-    expect(isPeerDiscoverableUsageKey(bob!)).toBe(false);
 
     // Row-id-only credential (no accountID, no orgID) -> also place-scoped & non-shared
     setupDb(null, "oc_row", "cred_local_only");
@@ -2575,7 +2599,6 @@ describe("accounts across reads (review fixes)", () => {
     const [verified] = (await svc4.report()).providers;
     expect(verified?.key).toBe("opencode:acc_1__wrk_1");
     expect(isSharedUsageKey(verified!)).toBe(true);
-    expect(isPeerDiscoverableUsageKey(verified!)).toBe(true);
   });
 
   it("tags matching local and hub accounts with the same opaque same_account hash and omits it when unmatched", async () => {
@@ -2619,7 +2642,7 @@ describe("accounts across reads (review fixes)", () => {
       server_time: new Date(NOW).toISOString(),
       providers: [
         {
-          id: "antigravity", key: "antigravity@abcdef012345", account: null, plan: null, problem: null,
+          id: "antigravity", key: "antigravity@abcdef012345", account: null, plan: null, problem: null, whose: "0123456789abcdef",
           checked_at: new Date(NOW).toISOString(),
           windows: [{ kind: "week", scope: null, used_percent: 61, resets_at: new Date(NOW + HOUR).toISOString(), starts_at: null }],
         },
@@ -2676,35 +2699,27 @@ describe("accounts across reads (review fixes)", () => {
     const body = (await okRes.json()) as UsageReport;
     expect(body.providers.map((p) => p.key)).toEqual(["claude:acct-visible", "antigravity@abcdef012345"]);
     expect(body.providers[0]).not.toHaveProperty("statusline_offer");
+    expect(body.providers.filter((account) => "whose" in account)).toEqual([]);
     expect(body.removed).toBeUndefined();
     expect(body.missing_commands).toBeUndefined();
 
-    // Consent disabled while peerSync.merge is in flight -> 403 usage_disabled
+    // what changes while the accounts are being read counts: `during` runs before the read answers
+    const reading = (during: () => void) => ({ report: service.report, reportWithStatus: async () => { during(); return { report: sampleReport, removedReadable: true }; } });
+    const shared = (during: () => void, options: Parameters<typeof handleSharedUsageRequest>[3]) =>
+      handleSharedUsageRequest(new Request("http://x/api/usage/shared"), new URL("http://x/api/usage/shared?providers=claude,antigravity"), reading(during), options);
+
+    // Consent disabled -> 403 usage_disabled
     let enabled = true;
-    const disabledMidMerge = await handleSharedUsageRequest(new Request("http://x/api/usage/shared"), new URL("http://x/api/usage/shared?providers=claude,antigravity"), service, {
-      isEnabled: () => enabled,
-      excludedKeys: () => new Set(),
-      peerSync: { merge: async (report) => { enabled = false; return report; } },
-    });
-    expect(disabledMidMerge.status).toBe(403);
+    expect((await shared(() => { enabled = false; }, { isEnabled: () => enabled, excludedKeys: () => new Set() })).status).toBe(403);
 
-    // Account hidden while peerSync.merge is in flight -> filtered out with fresh exclusions
+    // Account hidden -> filtered out with fresh exclusions
     let hidden: ReadonlySet<string> | null = new Set();
-    const hiddenMidMerge = await handleSharedUsageRequest(new Request("http://x/api/usage/shared"), new URL("http://x/api/usage/shared?providers=claude,antigravity"), service, {
-      isEnabled: () => true,
-      excludedKeys: () => hidden,
-      peerSync: { merge: async (report) => { hidden = new Set(["claude:acct-visible", "claude:acct-hidden"]); return report; } },
-    });
-    expect(hiddenMidMerge.status).toBe(200);
-    expect(((await hiddenMidMerge.json()) as UsageReport).providers.map((p) => p.key)).toEqual(["antigravity@abcdef012345"]);
+    const hiddenMeanwhile = await shared(() => { hidden = new Set(["claude:acct-visible", "claude:acct-hidden"]); }, { isEnabled: () => true, excludedKeys: () => hidden });
+    expect(hiddenMeanwhile.status).toBe(200);
+    expect(((await hiddenMeanwhile.json()) as UsageReport).providers.map((p) => p.key)).toEqual(["antigravity@abcdef012345"]);
 
-    // Removal list becomes unreliable while peerSync.merge is in flight -> 503 usage_unavailable
+    // Removal list becomes unreliable -> 503 usage_unavailable
     let reliableExclusions: ReadonlySet<string> | null = new Set();
-    const corruptMidMerge = await handleSharedUsageRequest(new Request("http://x/api/usage/shared"), new URL("http://x/api/usage/shared?providers=claude,antigravity"), service, {
-      isEnabled: () => true,
-      excludedKeys: () => reliableExclusions,
-      peerSync: { merge: async (report) => { reliableExclusions = null; return report; } },
-    });
-    expect(corruptMidMerge.status).toBe(503);
+    expect((await shared(() => { reliableExclusions = null; }, { isEnabled: () => true, excludedKeys: () => reliableExclusions })).status).toBe(503);
   });
 });

@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, type Stats } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import type { NetConnectOpts } from "node:net";
@@ -14,6 +14,7 @@ import { agentSessionKey } from "../../../../packages/protocol/live-session.ts";
 import { registerCatalogSource } from "../common/catalog-sources.ts";
 import { agentGet, paneProcessInfo } from "../../herdr/client.ts";
 import { recentProcessTable, runsAgent } from "../common/agent-processes.ts";
+import { argvOf } from "../../platform/linux-process.ts";
 import { processEnviron } from "../../platform/process-env.ts";
 import { descendantProcesses, freshWindowsProcessTableEntry, tryWindowsProcessTable, windowsArgv, windowsTableWatermark, type ProcessRow } from "../../platform/windows-processes.ts";
 import { readWindowsOwnerOnlyFile } from "../../platform/windows-private-acl.ts";
@@ -98,9 +99,7 @@ export function isPiProcess(argv: readonly string[]): boolean {
 
 /** Linux Herdr versions can omit argv; recover it from this foreground PID, never its name. */
 export function processArgv(pid: number): readonly string[] | null {
-  if (process.platform !== "linux") return null;
-  try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean); }
-  catch { return null; }
+  return argvOf(pid)?.filter(Boolean) ?? null;
 }
 
 const UNREAD = "\0unread";
@@ -432,6 +431,9 @@ export interface PiForegroundBridge {
   /** Whether that pi is still the pane's one foreground pi: asked again, never cached. */
   still(): Promise<boolean>;
 }
+
+/** That pi with the session file a request to it is meant for; null where pi names none (`--no-session`). */
+export interface PiSessionBridge extends PiForegroundBridge { session?: string | null }
 
 function nearestPiProcesses<T extends { pid: number }>(rows: readonly ProcessRow[], matches: T[]): T[] {
   if (matches.length <= 1) return matches;

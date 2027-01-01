@@ -23,14 +23,15 @@ import { createAnswers } from "./core-wire-answers.ts";
  *   resizes nothing); with `automatic` (a card's answer) as automatic input, which hc holds as no
  *   person's draft;
  * - `pane.send_keys` as those keys' bytes in the same way, or hc's `terminal.keys` for a key that
- *   only hc can encode for the program's keyboard mode;
+ *   only hc can encode for the program's keyboard mode; with `direct`, such a key too as the bytes hc
+ *   would write (key-encoding.ts `encodeChord`), right after the caller's checks;
  * - `agent.prompt` as hc's `terminal.send` (paste and Enter, refused while the program is blocked, but for
  *   agy's plan review, whose input box takes the reply: snapshot.ts `agyPlanReview`), refused as `input_draft`
  *   once hc dropped a send it held past DRAFT_HOLD_MS (core-wire-parts.ts) for a draft typed in the terminal;
  * - `events.subscribe` from hc's own event stream: status changes per pane, and terminal and layout
  *   changes as herdr's lifecycle events.
  *
- * On a core no Herdr app arranges (its document was never written: the desktop app's own core),
+ * On a core no Herdr app arranges (its document was never written),
  * Ovis keeps names and a pane's workspace and tab in terminal labels, and the order of workspaces
  * and tabs, each tab's splits and its zoom in a document of its own, `ovis-layout`
  * (layout-doc.ts; `ping` says which in `layout`). Where the app arranges them, they are the app's.

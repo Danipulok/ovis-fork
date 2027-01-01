@@ -10,7 +10,7 @@ import * as pendingInput from "./pending-input.ts";
 import { OmoStatus } from "../agents/common/line-status.ts";
 import { omoSessionFolder } from "../agents/omo/omo.ts";
 import * as processEnv from "../platform/process-env.ts";
-import { foregroundChoice } from "../agents/claude/claude-selection.ts";
+import { foregroundChoice, unlessOvertaken } from "../agents/claude/claude-selection.ts";
 import * as piModule from "../agents/pi/pi.ts";
 import { heldToPiLookup, linearPiFound } from "../agents/pi/pi-lookup.fake.ts";
 import * as codexModule from "../agents/codex/codex.ts";
@@ -62,7 +62,7 @@ afterEach(() => {
 
 describe("resumable follow-up receipts (#2421)", () => {
   it.each(["sent", "discarded"] as const)("recovers a relayed Codex %s receipt without typing again or sharing it with another device", async (outcome) => {
-    const f = await setup("remote-codex-resume", "codex", "› Message\n", { bridgeToken: "fixture-bridge-token", machines: false });
+    const f = await setup("remote-codex-resume", "codex", "› Message\n", { token: "fixture-bridge-token", bridgeOnly: true, machines: false });
     const endpoint = MachineManager.prototype.endpoint;
     const remoteId = "receipt-test-remote";
     const remote = spyOn(MachineManager.prototype, "endpoint").mockImplementation(function (this: MachineManager, id: string) {
@@ -120,7 +120,7 @@ describe("resumable follow-up receipts (#2421)", () => {
   }, 25_000);
 
   it("retains a relayed Codex sent receipt for a closed owner after an explicit resend", async () => {
-    const f = await setup("remote-codex-closed-owner", "codex", "› Message\n", { bridgeToken: "fixture-bridge-token", machines: false });
+    const f = await setup("remote-codex-closed-owner", "codex", "› Message\n", { token: "fixture-bridge-token", bridgeOnly: true, machines: false });
     const endpoint = MachineManager.prototype.endpoint;
     const remoteId = "receipt-test-remote";
     const remote = spyOn(MachineManager.prototype, "endpoint").mockImplementation(function (this: MachineManager, id: string) {
@@ -394,15 +394,18 @@ describe("Ovis-origin Pi transcript receipts", () => {
     await f.queue(906, "/thinking high");
     await f.state("idle");
     await f.waitBytes(`${paste("/thinking high")}\r`);
+    // one that begins with the sign of its shell goes as words, behind a sign that nobody sees: Pi records that, so it has one
     f.socket.send({ type: "submit", id: 908, pane_id: f.pane, text: "!git status", payload: "!git status", delivery: "immediate" });
     expect((await f.socket.result(908)).ok).toBe(true);
-    await f.waitBytes(`${paste("!git status")}\r`);
+    await f.waitBytes(`${paste("\u200b!git status")}\r`);
+    await f.socket.wait((frame) => frame.type === "pending-messages" && frame.pane_id === f.pane
+      && frame.messages.some((item: PendingMessage) => item.request_id === 908 && item.text === "!git status" && item.error?.code === "pi_transcript_pending"), from);
     f.socket.send({ type: "submit", id: 907, pane_id: f.pane, text: "/not-a-pi-command", payload: "/not-a-pi-command", delivery: "immediate" });
     expect((await f.socket.result(907)).ok).toBe(true);
     await f.socket.wait((frame) => frame.type === "pending-messages" && frame.pane_id === f.pane
       && frame.messages.some((item: PendingMessage) => item.request_id === 907 && item.error?.code === "pi_transcript_pending"), from);
     const receipts = f.socket.seen.slice(from).flatMap((frame) => frame.type === "pending-messages" ? frame.messages as PendingMessage[] : []);
-    expect(receipts.filter((item) => ["/model", "/thinking high", "!git status"].includes(item.text) && item.error?.code?.includes("transcript"))).toEqual([]);
+    expect(receipts.filter((item) => ["/model", "/thinking high"].includes(item.text) && item.error?.code?.includes("transcript"))).toEqual([]);
   }, 20_000);
 
   it("confirms a receipt queued behind a Pi command once its record lands, each sent once and in order", async () => {
@@ -791,7 +794,8 @@ describe("connection-owned pending input", () => {
     const record = readFileSync(path);
     if (!verified) {
       rmSync(path);
-      expect(await foregroundChoice(f.pane)).toBeNull();
+      // a roster read that saw the record may end during this one
+      expect(await unlessOvertaken(() => foregroundChoice(f.pane))).toBeNull();
     }
     const message = await f.queue(542, "session became known");
     if (!verified) writeFileSync(path, record);

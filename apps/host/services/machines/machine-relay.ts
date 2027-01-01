@@ -156,16 +156,27 @@ export class MachineRelay {
     // a key is unescaped only outside a JSON string: this finds the frame's own `writes`, never one in its data
     const writesAt = raw.indexOf('"writes":');
     const oddStamp = writesAt >= 0 && !STAMP_AS_SENT.test(raw.slice(writesAt));
-    if (!raw.includes('"tokens"') && !pasteDir && !tabs && vouched.length === 0 && !oddStamp) return raw;
+    const tokenKey = raw.includes('"tokens"');
+    let decoded: unknown;
+    // Snapshot keys may be JSON-escaped (for example, `"\\u0074okens"`). Decode those frames before the
+    // fast path so an escaped `tokens` key cannot bypass the browser's redaction transform.
+    if (!tokenKey && !pasteDir && !tabs && vouched.length === 0 && !oddStamp) {
+      try { decoded = JSON.parse(raw); } catch { return raw; }
+      if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded) || (decoded as { type?: unknown }).type !== "snapshot") return raw;
+    }
     let message: ServerMessage;
-    try { message = JSON.parse(raw) as ServerMessage; } catch { return raw; }
+    try { message = (decoded === undefined ? JSON.parse(raw) : decoded) as ServerMessage; } catch { return raw; }
     if (typeof message !== "object" || message === null || Array.isArray(message)) return raw;
-    if (message.type === "snapshot" && remoteSnapshot(message.snapshot) === null) return null;
     if (message.type === "pty-data" && message.writes !== undefined && parseWriteStamp(message.writes) === null) {
       const { writes: _notStamp, ...bytes } = message;
       return JSON.stringify(bytes);
     }
     let marked = false;
+    if (message.type === "snapshot") {
+      const snapshot = remoteSnapshot(message.snapshot);
+      if (snapshot === null) return null;
+      if (snapshot !== message.snapshot) { message = { ...message, snapshot }; marked = true; }
+    }
     if (message.type === "features" || message.type === "snapshot") {
       for (const feature of vouched) {
         if (!message.features?.includes(feature)) continue;
@@ -237,7 +248,7 @@ export class MachineRelay {
         text = JSON.stringify({ type: "role", mode: "observe" });
       } else if (message?.type === "browser-control" || message?.type === "browser-input") {
         // A PC from before the built-in browser's removal still acts on these, and cannot tell who sent them: the
-        // relayed socket arrives as this server's trusted bridge, whoever the open LAN or Portal let in.
+        // relayed socket arrives as this server's trusted bridge, whoever the open LAN let in.
         this.send(JSON.stringify({ type: "error", code: "browser_refused", message: "This server no longer drives a PC's browser tabs" }));
         return;
       }

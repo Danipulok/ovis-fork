@@ -3,7 +3,7 @@ import { isAgentAtRest } from "../../../packages/protocol/agent-status.ts";
 import { agentSessionKey } from "../../../packages/protocol/live-session.ts";
 import { randomBytes } from "node:crypto";
 import type { HerdrPane, InteractivePrompt, PanePromptResponse, SessionSnapshot, SlashCommand } from "../../../packages/protocol/protocol.ts";
-import { cachedPaneCommands } from "./commands.ts";
+import { cachedPaneCommands, clearCommandsCache } from "./commands.ts";
 import { builtinCommands } from "./command-catalog.ts";
 import { piRecordText } from "../agents/pi/pi-delivery.ts";
 import { agentProcesses, readCommandTranscript } from "./transcript-paths.ts";
@@ -219,13 +219,15 @@ export function commandSendFrom(pane: HerdrPane, agent: string, commands: SlashC
   const row = text.trim().toLocaleLowerCase() === `/${first.name.toLocaleLowerCase()}`
     ? commands.find((row) => (row.trigger ?? "/") === "/" && row.name.toLocaleLowerCase() === first.name.toLocaleLowerCase()) : undefined;
   const pickerOnly = (row?.forms?.length ?? 0) > 0 && !row!.forms!.some((form) => form.match === "bare");
+  const words = text.trim().toLocaleLowerCase().split(/\s+/u);
+  const viewOnly = agentDriver(agent).source?.views?.some((view) => `/${view}` === `${words[0]} ${words[1]}`) === true;
   const sessionChange = !withheld && /^\/(?:clear|new|reset|resume)(?:\s|$)/iu.test(text.trim())
     && commands.some((row) => row.source === "builtin" && row.name === first.name);
   return { id: randomBytes(12).toString("hex"), text, at: Date.now(), agent, identity: outcomeIdentity(pane),
     visibility: { terminalId: pane.terminal_id, discovering: pane.agent_session == null, identity: outcomeIdentity(pane), label: pane.agent },
     screen, invocations, form: first.form ?? null, store: null,
     ...(withheld ? { withheld: true as const } : {}),
-    ...(withheld || pickerOnly ? { terminalRequired: true as const } : {}),
+    ...(withheld || pickerOnly || viewOnly ? { terminalRequired: true as const } : {}),
     ...(sessionChange ? { sessionChange: { terminalId: pane.terminal_id } } : {}) };
 }
 
@@ -411,6 +413,7 @@ export async function commandOutcomes(paneId: string, pane: HerdrPane, prompt: I
       transcriptAt: same && sent.transcriptEvidence && sent.transcriptEvidence.at < (sent.transcriptClosedAt ?? Infinity)
         ? sent.transcriptEvidence.at : undefined,
     });
+    if (observed.catalog_changed && !sent.outcome?.catalog_changed) clearCommandsCache();
     sent.outcome = observed;
     return observed;
   });

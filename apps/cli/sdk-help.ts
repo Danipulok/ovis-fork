@@ -1,3 +1,4 @@
+import { guides } from "./sdk-guides.ts";
 import { DEFAULT_PORT } from "../../packages/protocol/protocol.ts";
 
 export const DEFAULT_OVIS_URL = `http://127.0.0.1:${DEFAULT_PORT}`;
@@ -18,7 +19,7 @@ export function sdkHelp(subcommand?: string): string {
         "",
       ].join("\n");
     case "guide":
-      return "Usage: ovis sdk guide <topic>\n\nTopics: sdk, agents, machines, orchestration, worktrees, browser, recovery\n";
+      return `Usage: ovis sdk guide <topic>\n\nTopics: ${[...guides.keys()].join(", ")}\n`;
     case "describe":
       return [
         "Usage: ovis sdk describe <toolName> [--json] [--url <url>]",
@@ -44,8 +45,30 @@ export function sdkHelp(subcommand?: string): string {
         "  --token-env <ENV>        Read bearer token from environment variable ENV",
         "  --device-token <tok>     Device token (default: $OVIS_DEVICE_TOKEN)",
         "  --device-token-env <ENV> Read device token from environment variable ENV",
+        "  --restart-wait <seconds> How long a call waits for an Ovis that restarts (default: 30). 0 tells the error at once.",
+        "                           Reads wait, and writes whose key Ovis takes once: tasks.start, tasks.assign,",
+        "                           tasks.report, jobs.start. No other write is ever sent twice",
         "  --read-only              Allow only passive reads",
         "  --                       Treat all following --key flags as tool arguments",
+        "  -h, --help               Show this help",
+        "",
+      ].join("\n");
+    case "follow":
+      return [
+        "Usage: ovis sdk follow <taskId|panelId>... [flags]",
+        "",
+        "Wait for tasks you handed out with tasks.start or tasks.assign. Returns when one of them reports, ends, dies or",
+        "shows a prompt that was not named yet, or when Ovis restarted, with what happened to each and what to do next.",
+        "Wait for a web page that the person has, as after browser.hand_over, by its panelId: returns when they gave it",
+        "back or closed it.",
+        "It has no time limit of its own. Cut off, run the same command again: it reads the tasks as they are now, so",
+        "nothing is missed. To wait again after it returned, run the command it printed: an ID there carries a mark",
+        "(ID:mark) of what you were told, so an open prompt does not end the next wait at once.",
+        "",
+        "Flags:",
+        "  --timeout <seconds>      Return after this long with nothing new",
+        "  --url, --token, --token-env, --device-token, --device-token-env",
+        "                           As in ovis sdk call",
         "  -h, --help               Show this help",
         "",
       ].join("\n");
@@ -61,10 +84,11 @@ export function sdkHelp(subcommand?: string): string {
         "  guide <topic>                             Read an offline agent guide",
         "  describe <toolName> [--json]              Show tool metadata and JSON Schema",
         "  call <toolName> [--input <json> | --k v]  Invoke a tool and print JSON result",
+        "  follow <taskId|panelId>...                Wait until one of your tasks needs you, or a page is yours again",
         "",
         "Environment:",
         `  OVIS_URL           Target Ovis host URL (default: the Ovis the ovis command belongs to, else ${DEFAULT_OVIS_URL})`,
-        "  OVIS_TOKEN         Bearer token for Ovis host authentication",
+        "  OVIS_TOKEN         Bearer token for Ovis host authentication (default: the token in that Ovis's own settings)",
         "  OVIS_DEVICE_TOKEN  Device token fallback when OVIS_TOKEN is unset",
         "",
       ].join("\n");
@@ -92,6 +116,7 @@ export function mcpHelp(): string {
     `  --url <ovis-url>              Target Ovis host URL (default: $OVIS_URL, else the Ovis the ovis command belongs to, else ${DEFAULT_OVIS_URL})`,
     "  --ovis-token-env <ENV>        Env var holding Ovis host Bearer token (default: $OVIS_TOKEN)",
     "  --ovis-device-token-env <ENV> Env var holding Ovis host Device token (default: $OVIS_DEVICE_TOKEN)",
+    "  --restart-wait <seconds>      How long a call waits for an Ovis that restarts, as in ovis sdk call (default: 30)",
     "",
     "Tool Filtering:",
     "  --read-only                   List and allow only passive reads",

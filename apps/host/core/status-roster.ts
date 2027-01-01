@@ -35,8 +35,8 @@ export type OccupantChange = "agent" | "session" | "terminal" | "absent";
 function afterHandoff<T extends HerdrPane>(row: T, agent: string | null): T {
   const next = { ...row, agent, agent_session: null, display_agent: null, agent_status: "unknown" };
   for (const field of [
-    "agent_kind", "agent_message", "agent_progress", "core_status_time", "copilot_processing",
-    "background_wait", "background_tasks", "turn_failed", "plan", "context", "tokens", "state_labels",
+    "agent_kind", "agent_message", "agent_progress", "core_status_time",
+    "background_wait", "background_tasks", "turn_failed", "finish_alert", "plan", "context", "tokens", "state_labels",
   ] as const) delete next[field];
   return next;
 }
@@ -56,7 +56,9 @@ export class StatusRoster {
   private generation = 0;
 
   constructor(
-    private readonly onChange: (id: string, kind: OccupantChange) => void,
+    /** `pane`: the row that shows the change, at the status told since its read began, if any */
+    /** `pane`: what is there now, or, of one that is absent, where its terminal is listed instead with the same agent */
+    private readonly onChange: (id: string, kind: OccupantChange, pane?: HerdrPane) => void,
     private readonly restoredChange: (pane: HerdrPane) => "terminal" | "session" | null,
   ) {}
 
@@ -194,7 +196,8 @@ export class StatusRoster {
         continue;
       }
       const change = this.change(pane);
-      if (change) this.onChange(id, change);
+      const told = before?.event && before.event.read > read ? before.event.report : undefined;
+      if (change) this.onChange(id, change, told ? { ...pane, agent_status: told.status } : pane);
       const reported = pane.agent && pane.agent_session?.agent === pane.agent ? pane.agent_session : undefined;
       // Keep the last selection across a less specific report of the same ID.
       const kept = !change && before?.agent === pane.agent ? before?.session : undefined;
@@ -214,7 +217,8 @@ export class StatusRoster {
       if (present.has(id)) continue;
       this.panes.delete(id);
       if (before.read > read) continue;
-      this.onChange(id, "absent");
+      // herdr can list a pane where it moved to before it tells of the move
+      this.onChange(id, "absent", before.terminal ? panes.find((pane) => pane.terminal_id === before.terminal && (pane.agent ?? null) === before.agent) : undefined);
       this.occupants.delete(id);
     }
     for (const [id, closed] of this.closed) if (closed < read) this.closed.delete(id);

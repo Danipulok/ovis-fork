@@ -2,8 +2,10 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ACTIVE_LATE_DAYS, COUNTS_LATE_DAYS, TELEMETRY_COUNTERS, TELEMETRY_SHOWN, TELEMETRY_THEME_IDS, telemetrySettings, type TelemetryHarness, type TelemetrySettings, type TelemetryUsage, type TelemetryWidthCounts } from "../../packages/protocol/telemetry.ts";
-import { handle, readActive, readCounts, readEvent, requestCountry, type Env } from "./worker.ts";
+import { ACTIVE_LATE_DAYS, COUNTS_LATE_DAYS, MAX_COUNTS_BYTES, TELEMETRY_HOST_COUNTERS, TELEMETRY_THEME_IDS, telemetrySettings, type TelemetryHarness, type TelemetrySettings, type TelemetryUsage, type TelemetryWidthCounts } from "../../packages/protocol/telemetry.ts";
+import { MAX_SETTINGS_BYTES, type TelemetrySettingsSide } from "../../packages/protocol/telemetry-settings.ts";
+import { CONTROL_NAMES, DONE, PRESSED, SHOWN, VIEWS } from "../../packages/wire/counted.ts";
+import { handle, readActive, readCounts, readEvent, readSettingsUse, requestCountry, type Env } from "./worker.ts";
 
 const event = {
   event: "update", install_id: "0b5f3c2e-8a51-4c47-9d0e-3f6a2b1c9e84", version: "0.4.2", previous_version: "0.4.1",
@@ -349,7 +351,7 @@ describe("telemetry receiver: active", () => {
     expect(rows).toHaveLength(1);
   });
 
-  const usage: TelemetryUsage = { surfaces: ["browser", "mobile-pwa"], ingress: ["local", "tailscale"], prompt_answers: 3, alerts_delivered: 2, alerts_opened: 1 };
+  const usage: TelemetryUsage = { surfaces: ["browser", "desktop-app", "mobile-pwa"], ingress: ["local", "tailscale"], prompt_answers: 3, alerts_delivered: 2, alerts_opened: 1 };
 
   test("active: readActive takes a message with the day's usage, and an older sender's without it", () => {
     expect(readActive({ ...active, usage }, now)?.usage).toEqual(usage);
@@ -489,11 +491,12 @@ describe("telemetry receiver: active", () => {
 describe("telemetry receiver: counts", () => {
   const narrow: TelemetryWidthCounts = { counts: { chat_send: 3, view_terminal_by_header: 1, view_terminal_claude: 1 }, shown: ["composer", "view_switch_header"] };
   const counts = { event: "counts", day: "2026-10-07", install_id: event.install_id, version: "0.5.5", narrow, wide: null };
+  const host: TelemetryWidthCounts = { counts: { sdk_call: 4 }, shown: ["mcp"] };
   const postCounts = (body: string) => new Request("https://receiver.test/v1/counts", { method: "POST", headers: { "content-type": "application/json" }, body });
   const sqliteEnv = (db: Database): Env => ({ DB: { prepare: (query) => ({ bind: (...values) => ({ run: async () => db.prepare(query).run(...(values as (string | null)[])) }) }) } });
 
   test("takes a finished day's counts per width, up to COUNTS_LATE_DAYS back, and stores no country", async () => {
-    expect(readCounts(counts, now)).toEqual({ day: "2026-10-07", install_id: event.install_id, version: "0.5.5", narrow, wide: null });
+    expect(readCounts(counts, now)).toEqual({ day: "2026-10-07", install_id: event.install_id, version: "0.5.5", narrow, wide: null, host: null, next_narrow: null, next_wide: null });
     const earliest = new Date(now.getTime() - COUNTS_LATE_DAYS * 86_400_000).toISOString().slice(0, 10);
     expect(readCounts({ ...counts, day: earliest }, now)?.day).toBe(earliest);
     expect(readCounts({ ...counts, wide: narrow, narrow: null }, now)?.wide).toEqual(narrow);
@@ -502,29 +505,54 @@ describe("telemetry receiver: counts", () => {
     expect((await handle(from(postCounts(JSON.stringify(counts)), { country: "KR" }), env, now)).status).toBe(204);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.query).toContain("INSERT OR IGNORE INTO counts");
-    expect(rows[0]!.values).toEqual(["2026-10-07", event.install_id, "0.5.5", JSON.stringify(narrow), null]);
+    expect(rows[0]!.values).toEqual(["2026-10-07", event.install_id, "0.5.5", JSON.stringify(narrow), null, null, null, null]);
     expect(JSON.stringify(rows)).not.toContain("KR");
   });
 
-  test("drops a counter, a shown control or a bucket it does not know and keeps the rest of the row", () => {
-    const newer = { counts: { ...narrow.counts, composer_rewind: 2, chat_send_twice: 1, view_chat_cursor: 4 }, shown: ["composer", "future_panel", "view_switch_header", "composer"] };
-    expect(readCounts({ ...counts, narrow: newer }, now)?.narrow).toEqual(narrow);
+  const alters = () => [...readFileSync(join(import.meta.dir, "README.md"), "utf8").matchAll(/"(ALTER TABLE counts ADD COLUMN [^"]+)"/g)].map((found) => found[1]!);
+
+  test("takes the sides of the screens of 0.6 beside the earlier ones', and refuses one without the other", async () => {
+    const next = { counts: { chat_send: 2, tab_new: 1 }, shown: ["composer"] }, sides = { host, next_narrow: next, next_wide: null };
+    const { env, rows } = fakeDb();
+    for (const body of [{ ...counts, ...sides }, { ...counts, narrow: null, ...sides }]) expect((await handle(postCounts(JSON.stringify(body)), env, now)).status).toBe(204);
+    expect(rows.map(({ values }) => values.slice(3))).toEqual([narrow, null].map((today) => [today && JSON.stringify(today), null, JSON.stringify(host), JSON.stringify(next), null]));
+    // the day an install was updated from an app that counted no features
+    expect(readCounts({ ...counts, next_narrow: null, next_wide: next }, now)).toMatchObject({ host: null, next_narrow: null, next_wide: next });
+    for (const body of [{ ...counts, host, next_narrow: next }, { ...counts, ...sides, next_wide: 1 }]) expect(readCounts(body, now)).toBeNull();
+  });
+
+  test("0.5.17 to 0.5.19 are taken as before, beside 0.6", async () => {
+    const db = new Database(":memory:");
+    db.exec(readFileSync(join(import.meta.dir, "schema.sql"), "utf8"));
+    const env = sqliteEnv(db), usage = { surfaces: ["browser"], ingress: ["local"], prompt_answers: 1, alerts_delivered: 0, alerts_opened: 0, agents: {}, answers: { screen: 1 } };
+    const install = (n: number) => `7c1d2a90-4b3e-4f5a-8c6d-9e0f1a2b3c4${n}`, side = { counts: { chat_send: 1 }, shown: [] };
+    for (const [n, version] of ["0.5.17", "0.5.18", "0.5.19", "0.6.0"].entries()) {
+      const next = version === "0.6.0", known = { version, install_id: install(n) };
+      const active = { event: "active", day: "2026-10-08", ...known, os: "linux", arch: "x64", install_method: "managed", harnesses: ["claude"], usage: next ? { ...usage, next_surfaces: ["mobile-pwa"] } : usage, runtime: "herdr" };
+      const sent = new Request("https://receiver.test/v1/active", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(active) });
+      expect((await handle(sent, env, now)).status).toBe(204);
+      expect((await handle(postCounts(JSON.stringify({ ...counts, ...known, ...(next ? { host, next_narrow: side, next_wide: null } : {}) })), env, now)).status).toBe(204);
+    }
+    expect(db.query("SELECT active.version, json_extract(usage, '$.next_surfaces[0]') AS opened, json_extract(next_narrow, '$.counts.chat_send') AS sent, json_extract(narrow, '$.counts.chat_send') AS today FROM active JOIN counts USING (install_id) ORDER BY 1").all())
+      .toEqual([["0.5.17", null, null], ["0.5.18", null, null], ["0.5.19", null, null], ["0.6.0", "mobile-pwa", 1]].map(([version, opened, sent]) => ({ version, opened, sent, today: 3 })));
+  });
+
+  test("keeps what ran without a page beside the widths, also on a day no page was open; an older sender's row has none", async () => {
+    const { env, rows } = fakeDb();
+    for (const body of [{ ...counts, host }, { ...counts, narrow: null, host }, counts]) expect((await handle(postCounts(JSON.stringify(body)), env, now)).status).toBe(204);
+    expect(rows.map(({ values }) => values.slice(3, 6))).toEqual([[JSON.stringify(narrow), null, JSON.stringify(host)], [null, null, JSON.stringify(host)], [JSON.stringify(narrow), null, null]]);
+  });
+
+  test("takes names it never heard of, a newer app's and an older one's, and drops what is written as no name and what is no bucket", () => {
+    const others = { counts: { "bar_ctrl-c": 1, composer_rewind: 2, key_agentAfter: 1, open_by_account_key: 1, "view_chat_dsh-tui": 4 }, shown: ["composer", "future_panel"] };
+    expect(readCounts({ ...counts, narrow: others }, now)?.narrow).toEqual(others as TelemetryWidthCounts);
+    const typed = { counts: { ...narrow.counts, "fix the bug": 2, "/home/me/work": 1, "me@example.com": 4, Name: 1, x: 1, ["a".repeat(49)]: 1, "이름": 1 }, shown: ["composer", "w1:p1", "", "my workspace", "view_switch_header", "composer"] };
+    expect(readCounts({ ...counts, narrow: typed }, now)?.narrow).toEqual(narrow);
     for (const bucket of [0, 5, 1.5, "1", null, -1]) {
       expect(readCounts({ ...counts, narrow: { ...narrow, counts: { ...narrow.counts, composer_voice: bucket } } }, now)?.narrow).toEqual(narrow);
     }
     const unordered = { counts: Object.fromEntries(Object.entries(narrow.counts).reverse()), shown: [...narrow.shown].reverse() };
     expect(JSON.stringify(readCounts({ ...counts, narrow: unordered }, now)?.narrow)).toBe(JSON.stringify(narrow));
-  });
-
-  test("stores each PC open way in the finished day's counts and drops an unknown way", async () => {
-    using db = new Database(":memory:");
-    db.exec(readFileSync(join(import.meta.dir, "schema.sql"), "utf8"));
-    const openWays = { open_by_account_key: 1, open_by_join: 2, open_by_saved_fallback: 3, open_by_saved_pairing: 4 };
-    const body = { ...counts, wide: { counts: { ...openWays, open_by_unknown: 1 }, shown: [] } };
-
-    expect((await handle(postCounts(JSON.stringify(body)), sqliteEnv(db), now)).status).toBe(204);
-    const saved = db.query<{ wide: string }, [string]>("SELECT wide FROM counts WHERE day = ?").get(counts.day);
-    expect(saved && JSON.parse(saved.wide)).toEqual({ counts: openWays, shown: [] });
   });
 
   test("refuses what is not a counts message, a day outside the window and a day not yet ended", async () => {
@@ -542,7 +570,10 @@ describe("telemetry receiver: counts", () => {
       { ...counts, narrow: { counts: {}, shown: [1] } },
       { ...counts, narrow: { counts: {}, shown: [], pane: "w1:p1" } },
       { ...counts, narrow: undefined },
+      { ...counts, host: null },
+      { ...counts, host: { counts: {} } },
       { ...counts, harnesses: ["claude"] },
+      { ...counts, host, harnesses: ["claude"] },
       { ...counts, prompt: "fix the bug" },
       noId,
     ]) expect(readCounts(body, now)).toBeNull();
@@ -553,13 +584,17 @@ describe("telemetry receiver: counts", () => {
     expect(rows).toEqual([]);
   });
 
-  test("a day with every counter used and every control shown, at both widths, fits the body limit", async () => {
-    const full: TelemetryWidthCounts = { counts: Object.fromEntries(TELEMETRY_COUNTERS.map((name) => [name, 4])), shown: [...TELEMETRY_SHOWN] };
-    const body = JSON.stringify({ ...counts, install_id: event.install_id, version: "1000.1000.1000-rc.123456789012345678", narrow: full, wide: full });
-    expect(new TextEncoder().encode(body).byteLength).toBeLessThan(8192);
+  test("a day with everything used and shown, at both widths and on the PC, fits its body limit, which the other messages do not get", async () => {
+    const used = [...DONE, ...PRESSED, ...CONTROL_NAMES, ...VIEWS], all = (names: readonly string[], shown: readonly string[]): TelemetryWidthCounts => ({ counts: Object.fromEntries([...names].sort().map((name) => [name, 4])), shown: [...shown].sort() });
+    const screens = all(used, [...new Set<string>([...PRESSED, ...CONTROL_NAMES, ...SHOWN])]);
+    const body = JSON.stringify({ ...counts, install_id: event.install_id, version: "1000.1000.1000-rc.123456789012345678", narrow: null, host: all(TELEMETRY_HOST_COUNTERS, ["mcp"]), next_narrow: screens, next_wide: screens });
+    // past this the limit has to grow, and the Worker with it, before anything is added
+    expect(new TextEncoder().encode(body).byteLength).toBeLessThan(MAX_COUNTS_BYTES * 0.9);
     const { env, rows } = fakeDb();
     expect((await handle(postCounts(body), env, now)).status).toBe(204);
-    expect(JSON.parse(rows[0]!.values[3] as string)).toEqual(full);
+    expect(JSON.parse(rows[0]!.values[6] as string)).toEqual(screens);
+    expect((await handle(postCounts(JSON.stringify({ pad: "x".repeat(MAX_COUNTS_BYTES) })), env, now)).status).toBe(413);
+    expect((await handle(new Request("https://receiver.test/v1/active", { method: "POST", headers: { "content-type": "application/json" }, body }), env, now)).status).toBe(413);
   });
 
   test("against the real table: the first message for a day stands, and the README's share query reads it", async () => {
@@ -595,8 +630,94 @@ describe("telemetry receiver: counts", () => {
     const create = readFileSync(join(import.meta.dir, "README.md"), "utf8").match(/"(CREATE TABLE IF NOT EXISTS counts [^"]+)"/)?.[1];
     expect(create).toBeDefined();
     db.exec(create!);
+    for (const alter of alters()) db.exec(alter);
     expect((await handle(postCounts(JSON.stringify(counts)), env, now)).status).toBe(204);
     expect(db.query("SELECT COUNT(*) AS n FROM active").get()).toEqual({ n: 1 });
     expect(db.query("SELECT COUNT(*) AS n FROM counts").get()).toEqual({ n: 1 });
+  });
+
+  test("an existing counts table takes a side added since only after the README's ALTERs, keeping its rows", async () => {
+    const schema = readFileSync(join(import.meta.dir, "schema.sql"), "utf8");
+    const before = schema.replace(/  (?:host|next_narrow|next_wide) TEXT CHECK .*\n/g, "");
+    const db = new Database(":memory:");
+    db.exec(before);
+    db.exec("INSERT INTO counts (day, install_id, version, narrow) VALUES ('2026-10-06', '11111111-2222-4333-8444-555555555555', '0.5.19', '{}')");
+    const send = () => handle(postCounts(JSON.stringify({ ...counts, host })), sqliteEnv(db), now);
+    await expect(send()).rejects.toThrow(/host/);
+    for (const alter of alters()) db.exec(alter);
+    expect(db.query("SELECT name FROM pragma_table_info('counts') ORDER BY name").all()).toEqual("day host install_id narrow next_narrow next_wide version wide".split(" ").map((name) => ({ name })));
+    expect((await send()).status).toBe(204);
+    expect(db.query("SELECT host FROM counts ORDER BY day").all()).toEqual([{ host: null }, { host: JSON.stringify(host) }]);
+  });
+});
+
+describe("telemetry receiver: settings", () => {
+  const phone: TelemetrySettingsSide = { list: 1, opened: "7_or_more", states: { chatWidth: "new", quickReplies: "tried", theme: "kept" }, values: { chatWidth: "wide", theme: "light" }, before: ["theme"] };
+  const message = { event: "settings", day: "2026-10-07", install_id: event.install_id, version: "0.6.0", phone, computer: null };
+  const postSettings = (body: unknown) => new Request("https://receiver.test/v1/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const sqliteEnv = (db: Database): Env => ({ DB: { prepare: (query) => ({ bind: (...values) => ({ run: async () => db.prepare(query).run(...(values as (string | null)[])) }) }) } });
+  const table = () => { const db = new Database(":memory:"); db.exec(readFileSync(join(import.meta.dir, "schema.sql"), "utf8")); return db; };
+
+  test("stores a finished day's settings per kind of device, and no country", async () => {
+    expect(readSettingsUse(message, now)).toEqual({ day: "2026-10-07", install_id: event.install_id, version: "0.6.0", phone, computer: null });
+    const { env, rows } = fakeDb();
+    expect((await handle(from(postSettings(message), { country: "KR" }), env, now)).status).toBe(204);
+    expect(rows.map((row) => row.values)).toEqual([[event.install_id, "2026-10-07", "0.6.0", JSON.stringify(phone), null]]);
+    expect(JSON.stringify(rows)).not.toContain("KR");
+  });
+
+  test("takes a newer app's setting, and drops what is written as no setting, no state and no word", () => {
+    const newer = { ...phone, list: 7, states: { ...phone.states, futureSetting: "kept" }, values: { ...phone.values, futureSetting: "x" }, before: ["futureSetting", "theme"] };
+    expect(readSettingsUse({ ...message, phone: newer }, now)?.phone).toEqual(newer as TelemetrySettingsSide);
+    const typed = { ...phone, states: { ...phone.states, wrapCode: "loved", "my words": "kept" }, values: { ...phone.values, chatWidth: "my own words", quickReplies: "yes, please", "my words": "x" }, before: ["theme", "my words", "wrapCode"] };
+    expect(readSettingsUse({ ...message, phone: typed }, now)?.phone).toEqual({ ...phone, values: { theme: "light" } });
+  });
+
+  test("refuses what is not a settings message, and a day not yet ended or too old", async () => {
+    for (const body of [
+      { ...message, event: "counts" }, { ...message, day: "2026-10-08" }, { ...message, day: "2026-09-23" }, { ...message, install_id: "me@example.com" }, { ...message, version: "latest" },
+      { ...message, phone: null }, { ...message, phone: { ...phone, device: "a" } }, { ...message, phone: { ...phone, list: 0 } }, { ...message, phone: { ...phone, opened: 12 } },
+      { ...message, phone: { ...phone, states: ["theme"] } }, { ...message, computer: "none" }, { ...message, changed_at: "2026-10-07T10:00:00Z" },
+    ]) expect(readSettingsUse(body, now)).toBeNull();
+    const { env, rows } = fakeDb();
+    expect((await handle(postSettings({ ...message, phone: null }), env, now)).status).toBe(400);
+    expect((await handle(new Request("https://receiver.test/v1/settings"), env, now)).status).toBe(405);
+    expect(rows).toEqual([]);
+  });
+
+  test("has a body limit of its own", async () => {
+    const { env, rows } = fakeDb();
+    const large: TelemetrySettingsSide = { ...phone, states: Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`setting${100 + i}WithALongName`, "gave_up"])), values: {}, before: [] };
+    expect((await handle(postSettings({ ...message, phone: large }), env, now)).status).toBe(204);
+    expect(JSON.parse(rows[0]!.values[3] as string)).toEqual(large);
+    expect((await handle(postSettings({ ...message, pad: "x".repeat(MAX_SETTINGS_BYTES) }), env, now)).status).toBe(413);
+  });
+
+  test("keeps one row per install, the latest day's", async () => {
+    using db = table();
+    const env = sqliteEnv(db);
+    const send = async (day: string, side: TelemetrySettingsSide) => (await handle(postSettings({ ...message, day, phone: side }), env, now)).status;
+    const row = () => db.query<{ day: string; phone: string }, []>("SELECT day, phone FROM setting_states").all().map(({ day, phone: side }) => ({ day, phone: JSON.parse(side) }));
+    expect(await send("2026-10-06", phone)).toBe(204);
+    const later: TelemetrySettingsSide = { ...phone, states: { theme: "gave_up" }, values: { theme: "light" } };
+    expect(await send("2026-10-07", later)).toBe(204);
+    // one that was held up on its way changes nothing
+    expect(await send("2026-10-05", phone)).toBe(204);
+    expect(row()).toEqual([{ day: "2026-10-07", phone: later }]);
+  });
+
+  test("an existing database takes the settings only after the README's CREATE, and its other messages before it", async () => {
+    using db = new Database(":memory:");
+    const schema = readFileSync(join(import.meta.dir, "schema.sql"), "utf8");
+    db.exec(schema.slice(0, schema.indexOf("-- One row per install (POST /v1/settings)")));
+    const env = sqliteEnv(db);
+    await expect(handle(postSettings(message), env, now)).rejects.toThrow(/setting_states/);
+    const counts = { event: "counts", day: "2026-10-07", install_id: event.install_id, version: "0.5.19", narrow: { counts: { chat_send: 1 }, shown: [] }, wide: null };
+    expect((await handle(new Request("https://receiver.test/v1/counts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(counts) }), env, now)).status).toBe(204);
+    const create = readFileSync(join(import.meta.dir, "README.md"), "utf8").match(/"(CREATE TABLE IF NOT EXISTS setting_states [^"]+)"/)?.[1];
+    expect(create).toBeDefined();
+    db.exec(create!);
+    expect((await handle(postSettings(message), env, now)).status).toBe(204);
+    expect(db.query("SELECT install_id, day FROM setting_states").all()).toEqual([{ install_id: event.install_id, day: "2026-10-07" }]);
   });
 });

@@ -7,15 +7,18 @@ import { linuxCodexStartup } from "./codex-startup.ts";
 import { descendantProcesses, windowsProcessTable } from "../platform/windows-processes.ts";
 import { jobProcessesBelow, linuxForegroundJob } from "../platform/foreground-job.ts";
 import { PAINT_END } from "./attach-session.ts";
+import { encodeChord, type KeyboardModes } from "./key-encoding.ts";
+import { KeyModeTracker } from "./key-modes.ts";
 import { type HcConnection, HcError, HcReplyError } from "../../../packages/hc/connection.ts";
 import { foreignLayout, OVIS_LAYOUT_DOC, type PaneDirection } from "../../../packages/hc/layout-doc.ts";
-import { AGENT_LABELS, isCmdProcess, isHermesInstalledLauncher, SHELL_AGENT_KINDS } from "../../../packages/hc/agent-identity.ts";
+import { AGENT_LABELS, isHermesInstalledLauncher, SHELL_AGENT_KINDS } from "../../../packages/hc/agent-identity.ts";
 import { AGENT_INPUT_DRAFT_MESSAGE } from "../../../packages/protocol/submit-outcome.ts";
 import { isRecord } from "../../../packages/hc/record.ts";
 import { agentInfoOf, agyPlanReview, coreHost, effectiveStatus, type FirstTurn, type SessionOf, type HcTerminal, hcKeyName, HERDR_PROTOCOL, keyBytes, LAYOUT_DOC, onOtherMachine, OTHER_WORKSPACE_ID, paneOf as buildPane, processInfoOf, runsCommandString, SPACE_LABEL, TAB_LABEL, terminalPlatform, WORKSPACE_NAME_LABEL } from "../../../packages/hc/snapshot.ts";
 import { AdapterError } from "../../../packages/hc/errors.ts";
 import { decided, type HandOff, handOverAs, handOverHeld, HerdrError, UNNAMED } from "../herdr/channel.ts";
 import { layoutCalls, LayoutStore, moveBesideEdit, newLayoutId, ownsLayout, ratioEdit, readCore, RESIZE_STEP, resizeEdit, swapEdit, zoomEdit } from "../../../packages/hc/layout-ops.ts";
+import { ownTerminals } from "../../../packages/hc/own-terminals.ts";
 import { checkoutFactsOf, checkoutHolding, defaultCheckoutPath, factsOf, git, gitDirIdentity, invalidateRepositoryCache, labeledWorktree, readGitDir, realPath, type Checkout, type Repository, repositoryOf, type RepositoryReads, WORKTREE_LABEL, WorktreeError, worktreeFolder, worktreeLabel } from "../../../packages/hc/worktrees.ts";
 import type { PaneInfo, PaneProcessInfo, SessionSnapshot, WorkspaceWorktreeInfo } from "../../../packages/protocol/runtime-api.ts";
 import type { WorktreeInfo } from "../../../packages/hc/worktree-info.ts";
@@ -147,14 +150,16 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
    * app's document, and the git folder identity behind each workspace's facts that git gave.
    */
   type ReadResult = Awaited<ReturnType<typeof readCore>> & { gitIds: Map<string, string | null>; started: Map<string, string>; processInfos?: Record<string, PaneProcessInfo> };
+  // another machine's terminals are only mirrored in this core's memory: they are listed, which asks that machine
+  const terminals = options.otherMachine ? undefined : ownTerminals(hc);
   const readOnce = async (): Promise<ReadResult> => {
     const began = Date.now();
     const stamp = places.begin();
     const { shown, own, terminals: listed } = await readCore(hc, {
-      firstTurn, sessionOf, host: coreHost(options.otherMachine, platform),
-      shown: (terminals) => {
-        forgetTurns(new Set(terminals.map((terminal) => terminal.address)));
-        return options.codexSession && terminals.some(needsJob) ? terminals.map(withJob) : terminals;
+      firstTurn, sessionOf, host: coreHost(options.otherMachine, platform), terminals,
+      shown: (live) => {
+        forgetTurns(new Set(live.map((terminal) => terminal.address)));
+        return options.codexSession && live.some(needsJob) ? live.map(withJob) : live;
       },
     });
     const processInfos: Record<string, PaneProcessInfo> | undefined = options.otherMachine ? undefined : Object.fromEntries(
@@ -239,7 +244,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     if (!found.own) throw new AdapterError("unsupported", "the Herdr app arranges this core's workspaces, tabs and panes");
     return found;
   };
-  const layoutOptions = { snapshot: read, newId: newLayoutId, terminal, terminalEnv: options.terminalEnv, startFolder };
+  const layoutOptions = { snapshot: read, newId: newLayoutId, terminal, terminalEnv: options.terminalEnv, startFolder, terminals };
   const layouts = new LayoutStore(hc, layoutOptions);
   // Each operation keeps its own authority through snapshot, environment and reconnect waits.
   const guardedLayouts = (beforeWrite?: () => void) => !beforeWrite ? layouts : new LayoutStore({
@@ -291,9 +296,13 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
    * terminal has (a viewer that typed sets the size, so it must set this one), answered once hc
    * took the close that follows them, so what the caller does next comes after the bytes. `hand` is admitted at the
    * pane's write gate first, in the pane's turn, and held until the bytes went (no lease is granted meanwhile), then told
-   * where the channel takes them, once the attach opened.
+   * where the channel takes them, once the attach opened. `bytes` that depend on the program's keyboard modes wait for
+   * hc's first paint, which says them, before the last checks. False: the modes gave none, nothing was typed, and the attach
+   * is over.
    */
-  const type = async (paneId: string, bytes: string, hand: HandOff, automatic: boolean, beforeWrite?: () => void): Promise<void> => {
+  const type = async (paneId: string, bytes: string | ((modes: KeyboardModes) => string | null), hand: HandOff, automatic: boolean, beforeWrite?: () => void): Promise<boolean> => {
+    const modes = new KeyModeTracker(), decoder = new TextDecoder(), painted = Promise.withResolvers<void>();
+    const encoded = () => typeof bytes === "string" ? bytes : modes.asked && bytes(modes.asked);
     const admission = await hand.admit();
     let lost = false;
     let handed = false;
@@ -301,23 +310,43 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     let lineLost = false;
     // the stream is over (hc's CLOSE, which can come with its answer to the attach, or the line went): no byte goes
     let ended = false;
+    const stillOpen = () => { if (ended) throw new HcError("closed", `hc ended the attach of ${paneId} before it took any typing`); };
     try {
       const record = await terminal(paneId);
       const { result, channel } = await hc.open("terminal.attach", { terminal: paneId, cols: record.cols, rows: record.rows }, {
-        onData: () => {},
-        onClose: (reason) => { ended = true; if (reason?.["reason"] === "connection_lost") lineLost = true; },
+        onData: (payload) => {
+          if (typeof bytes === "string") return;
+          modes.feed(decoder.decode(payload, { stream: true }));
+          if (modes.painted) painted.resolve();
+        },
+        onClose: (reason) => { ended = true; if (reason?.["reason"] === "connection_lost") lineLost = true; painted.resolve(); },
       }, undefined, beforeWrite);
-      if (ended) throw new HcError("closed", `hc ended the attach of ${paneId} before it took any typing`);
+      stillOpen();
+      // no bytes for the program's modes: nothing was or will be typed here, and the caller goes another way
+      const withoutBytes = async (): Promise<false> => {
+        // only once hc let go of this viewer, or, silent on the CLOSE for the connection's timeout, lost the line with it
+        await channel.close();
+        return false;
+      };
       try {
+        if (typeof bytes !== "string") {
+          const timer = setTimeout(painted.resolve, PAINT_MS);
+          await painted.promise;
+          clearTimeout(timer);
+          stillOpen();
+          if (encoded() === null) return await withoutBytes();
+        }
         if (hand.confirmWrite) {
           await hand.confirmWrite();
-          if (ended) throw new HcError("closed", `hc ended the attach of ${paneId} before it took any typing`);
+          stillOpen();
         }
+        const text = encoded();
+        if (text === null) return await withoutBytes();
         beforeWrite?.();
         // resized since it was looked up: type at the size it has now
         const now = result.terminal;
         if (now && (now.cols !== record.cols || now.rows !== record.rows)) channel.resize(now.cols, now.rows);
-        handOverAs(admission, () => automatic ? channel.writeAutomatic(bytes) : channel.write(bytes));
+        handOverAs(admission, () => automatic ? channel.writeAutomatic(text) : channel.write(text));
         handed = true;
       } finally {
         // With no handoff, a silent CLOSE must not replace a known refusal with a timeout.
@@ -325,6 +354,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
         else void channel.close().catch(() => {});
       }
       if (lineLost) throw new HcError("closed", `the line to hc ended before it took the typing into ${paneId}`);
+      return true;
     } catch (error) {
       // the bytes went and the line was lost before hc took the close behind them: they may still be typed
       lost = handed && lostAtHc(error);
@@ -616,8 +646,12 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     },
     async "pane.process_info"(params) {
       const paneId = paneIdOf(params);
-      // another machine's pids name nothing here: a reader must not take one of this PC's processes for it, nor fetch terminal.get over SSH only to discard it
-      if (options.otherMachine) return { type: "pane_process_info", process_info: { pane_id: paneId, other_machine: true, shell_pid: null, foreground_process_group_id: null, foreground_processes: [] } };
+      // another machine's pids name nothing here: a reader must not take one of this PC's processes for it, nor fetch terminal.get over SSH only to discard it.
+      // One that holds a message to the program there asks for it, and gets it apart from the rest (core/far-program.ts)
+      if (options.otherMachine) {
+        const far = params["far"] === true ? { far: processInfoOf(await terminal(paneId)) } : {};
+        return { type: "pane_process_info", process_info: { pane_id: paneId, other_machine: true, shell_pid: null, foreground_process_group_id: null, foreground_processes: [], ...far } };
+      }
       const found = withJob(await terminal(paneId));
       // a template's program runs below the shell hc names in front: read the rest of that job (#4052)
       const job = runsCommandString(found.foreground) ? await jobProcessesBelow(found.foreground.pid) : null;
@@ -649,11 +683,9 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     // herdr starts an agent by its kind (its command is its kind) from herdr's own manifests; hc has
     // none, so the kinds Ovis knows are offered, and the start types the command into the pane's
     // shell as a person would. Ovis's own shell-started agents are offered and started by the
-    // server itself (shell-agents.ts), through pane.send_text, except Command Code, which uses
-    // agent.start here so the adapter checks for an idle shell. Its resolved executable is local, and
-    // `cmd` is cmd.exe on Windows; neither Windows nor a machine-scoped adapter offers Command Code.
+    // server itself (shell-agents.ts), through pane.send_text.
     async "server.agent_manifests"() {
-      const manifests = Object.keys(AGENT_LABELS).filter((agent) => agent === "cmd" ? platform !== "win32" && !options.otherMachine : !SHELL_AGENT_KINDS.some((kind) => kind === agent))
+      const manifests = Object.keys(AGENT_LABELS).filter((agent) => !SHELL_AGENT_KINDS.some((kind) => kind === agent))
         .map((agent) => ({ agent, source: "herdr-core", source_kind: "herdr-core", local_override_shadowing_remote: false }));
       return { manifests };
     },
@@ -661,8 +693,6 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       const paneId = paneIdOf(params);
       const kind = params["kind"];
       if (typeof kind !== "string" || !/^[a-z][a-z0-9-]*$/.test(kind)) throw new AdapterError("invalid_params", "kind is required");
-      // Command Code's command `cmd` is cmd.exe here, which would answer as a started agent
-      if (!options.otherMachine && platform === "win32" && kind === "cmd") throw new AdapterError("invalid_params", "Command Code's command is cmd.exe on Windows");
       const args = Array.isArray(params["args"]) ? params["args"].filter((arg): arg is string => typeof arg === "string") : [];
       // a control character could end the quoted line early and type something else
       if (args.some((arg) => /[\u0000-\u001f\u007f]/.test(arg))) throw new AdapterError("invalid_params", "an argument holds a control character");
@@ -671,7 +701,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       const program = params["program"];
       if (program !== undefined && (typeof program !== "string" || !isAbsolute(program) || /[\u0000-\u001f\u007f]/.test(program))) throw new AdapterError("invalid_params", "program must be an absolute path");
       // the agent's own file in place of its name, run with its args: one only an alias of the user's shell names, which
-      // the quoted name below would not expand to (agent-launch.ts)
+      // the quoted name below would not expand to (agent-launch.ts), or one not on the PATH (claude-program.ts)
       const agentProgram = params["agent_program"];
       if (agentProgram !== undefined && (typeof agentProgram !== "string" || !isAbsolute(agentProgram) || /[\u0000-\u001f\u007f]/.test(agentProgram))) throw new AdapterError("invalid_params", "agent_program must be an absolute path");
       const run = program ?? agentProgram ?? command;
@@ -687,7 +717,6 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       await inTurn(paneId, () => decided(hand, async () => {
         const ready = await terminal(paneId);
         on = programPlatform(ready);
-        if (on === "win32" && kind === "cmd") throw new AdapterError("invalid_params", "Command Code's command is cmd.exe on Windows");
         // the terminal's own program must be a plain shell: one the app started as a program (`claude`)
         // is in front of itself too, and `sh -c claude` (a template, a line) runs it under dash's pid.
         // Such a pane never takes a start: no retry
@@ -698,9 +727,9 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
         const front = ready.foreground;
         const frontArgv = front?.argv ?? (front ? [front.name] : []);
         if ([own[0], frontArgv[0]].some((program) => /(?:^|\/)-?fish$/u.test(program ?? "")) && args.some((arg) => arg.includes("\\"))) throw new AdapterError("invalid_params", "fish would read a backslash in an argument differently");
-        // Command Code's program is the agent itself; the Codex launcher already carries its args.
-        const agentArgs = program === undefined || kind === "cmd" ? args : [];
-        line = startLine(shell, run, agentArgs);
+        // the Codex launcher already carries its args
+        const agentArgs = program === undefined ? args : [];
+        line = startLine(shell, program ?? command, agentArgs, program === undefined ? agentProgram : undefined);
         // and a plain shell in front now: a program it runs, or one it `exec`ed (same pid, `exec bash -c …` too), would take the line
         if (!ready.pid || front?.pid !== ready.pid || startShellOf(frontArgv, on) === null) throw new AdapterError("agent_pane_busy", `pane ${paneId} has no idle shell in front`);
         // on Windows the shell is in front whatever it runs before hc 0.1.21, and hc samples what is in front only twice a
@@ -775,10 +804,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
         const programs = named && namesAgent(named.flat(), kind) ? named : await running(record, Math.max(500, deadline - Date.now()), on);
         if (programs?.length) {
           const installedHermes = kind === "hermes" && on !== "win32" && isHermesInstalledLauncher(record.foreground?.argv ?? []);
-          const front = record.foreground;
-          const started = kind === "cmd"
-            ? !!front && isCmdProcess(front.argv?.length ? front.argv : [front.name])
-            : installedHermes || namesAgent(programs.flat(), kind);
+          const started = installedHermes || namesAgent(programs.flat(), kind);
           if (started) {
             if (remotePoll && Date.now() >= deadline) throw failed();
             return { type: "agent_started", pane_id: paneId };
@@ -787,6 +813,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
           // it reads the typed line (#5061): only one the line ran, or a command-not-found handler named for it
           // (`… -- amp`, `command not found: amp`), ends the start. A word naming the kind whole (`claude`,
           // `claude.exe`), not one only starting with it (`claude-tools`)
+          const front = record.foreground;
           left ||= on === "win32" || [front?.name ?? "", ...(front?.argv ?? [])].some((word) => word === run
             || word.split(/[\\/\s:]/).some((part) => part === runName || part.toLowerCase() === command || part.toLowerCase().startsWith(`${command}.`)));
         } else if (programs && left) throw new AdapterError("agent_start_failed", `${kind} did not start in pane ${paneId}`);
@@ -806,6 +833,15 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       const paneId = paneIdOf(params);
       const keys = Array.isArray(params["keys"]) ? params["keys"].filter((key): key is string => typeof key === "string") : [];
       await inTurn(paneId, async () => {
+        // `direct`: the keys go now, on what the caller has just checked. hc would hold a named one until nobody has typed
+        // for ~3 s, a paste right before it included, and then press it on whatever is there. Without sure bytes: by name
+        if (params["direct"] === true && keys.some((key) => keyBytes(key) === null)) {
+          const bytes = (modes: KeyboardModes) => {
+            const each = keys.map((key) => keyBytes(key) ?? encodeChord(key, modes));
+            return each.includes(null) ? null : each.join("");
+          };
+          if (await type(paneId, bytes, hand, params["automatic"] === true, beforeWrite)) return;
+        }
         // in order: a run of printable characters typed at once, a run of named keys and chords
         // through hc, which encodes them for the program's current keyboard modes
         let typed = "";
@@ -857,12 +893,11 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       return { type: "workspace_created", ...pane };
     },
     async "tab.create"(params, _hand, beforeWrite) {
-      // App and SDK writes carry the runtime guard. Check ownership in the same
-      // read that selects their workspace, before starting the shell.
+      // Also where the Herdr app arranges this core: a tab is a shell labeled into its workspace, with no layout
+      // document written, and the app groups terminals by those labels.
       const { tab, root_pane } = await guardedLayouts(beforeWrite).createTab(
         paneIdOf(params, "workspace_id"),
         { name: shellName(params), cwd: cwdOf(params), env: envOf(params), labels: moveLabel(params) },
-        beforeWrite ? ownRead : read,
       );
       return { type: "tab_created", tab, root_pane };
     },
@@ -992,9 +1027,6 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     };
   };
   methods["worktree.create"] = async (params, _hand, beforeWrite) => {
-    if (params["expected_core"] !== undefined && params["expected_core"] !== (await hc.hello()).core.id) {
-      throw new AdapterError("worktree_other_core", "The Ovis server serves another core");
-    }
     const workspaceId = paneIdOf(params, "workspace_id");
     const branch = textOf(params, "branch");
     if (!branch) throw new AdapterError("invalid_params", "branch is required");
@@ -1002,9 +1034,6 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     const initial = await inRepository(workspaceId);
     return oneAtATimeFor(initial.repository.repo_key, async (waited) => {
       const { shown, terminals, repository } = waited ? await inRepository(workspaceId) : initial;
-      if (params["expected_repo"] !== undefined && params["expected_repo"] !== repository.repo_key) {
-        throw new AdapterError("worktree_target_changed", "The workspace no longer names the selected repository");
-      }
       // as herdr: a worktree starts from the repository's own checkout, which the caller can ask instead
       if (repository.checkout !== repository.repo_root) throw new AdapterError("linked_worktree_source", `workspace ${workspaceId} is on a linked checkout of ${repository.repo_name}`);
       const path = typeof params["path"] === "string" && params["path"] !== "" ? params["path"] : defaultCheckoutPath(repository.repo_name, branch);
@@ -1080,9 +1109,6 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     });
   };
   methods["worktree.remove"] = async (params) => {
-    if (params["expected_core"] !== undefined && params["expected_core"] !== (await hc.hello()).core.id) {
-      throw new AdapterError("worktree_other_core", "The Ovis server serves another core");
-    }
     const workspaceId = paneIdOf(params, "workspace_id");
     const initial = await ownRead();
     const initialWorkspace = initial.shown.workspaces.find((candidate) => candidate.workspace_id === workspaceId);
@@ -1095,8 +1121,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       if (!workspace) throw new AdapterError("workspace_not_found", `workspace ${workspaceId} not found`);
       const facts = workspace.worktree;
       if (!facts?.is_linked_worktree) throw new AdapterError("not_linked_worktree", `workspace ${workspaceId} is not a linked worktree`);
-      if ((params["expected_checkout"] !== undefined && params["expected_checkout"] !== facts.checkout_path)
-        || (params["expected_repo"] !== undefined && params["expected_repo"] !== facts.repo_key)) {
+      if (params["expected_checkout"] !== undefined && params["expected_checkout"] !== facts.checkout_path) {
         throw new AdapterError("worktree_target_changed", "The workspace no longer names the confirmed checkout");
       }
       // only this workspace closes with the checkout: another one open on it, or with a terminal in it
@@ -1186,13 +1211,11 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     });
   };
 
-  methods["worktree.create_checked"] = methods["worktree.create"];
-  methods["worktree.remove_checked"] = methods["worktree.remove"];
   const STRUCTURAL_WRITES = new Set([
     "workspace.create", "tab.create", "pane.close", "tab.close", "workspace.close",
     "workspace.rename", "tab.rename", "pane.rename", "pane.split", "layout.set_split_ratio",
     "pane.resize", "pane.swap", "pane.zoom", "tab.move", "workspace.move", "pane.move",
-    "worktree.create", "worktree.create_checked", "worktree.open", "worktree.remove", "worktree.remove_checked",
+    "worktree.create", "worktree.open", "worktree.remove",
   ]);
   const INPUT_WRITES = new Set(["pane.send_text", "pane.send_keys", "agent.prompt", "agent.start"]);
   return async (request) => {

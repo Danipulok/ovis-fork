@@ -320,13 +320,17 @@ release_js() {
     const isDir = (path) => { try { return statSync(path).isDirectory(); } catch { return false; } };
     const same = (left, right) => { try { return readFileSync(left).equals(readFileSync(right)); } catch { return false; } };
     const COPIES = ["devices.json", "preferences.json", "muted-panes.json", "preferences-id.json", "state-merge.json", "state-merge-devices-incomplete.json"];
+    const SHARED = ["account-pending.json", "account-move.json", "account-move-abort.json", "tailnet-nodes.json"];
     // the dir under the old name holds state of its own: more than the bridge registry and the merge copies
     const ownState = (legacy, next) => {
       try {
         if (!isDir(legacy)) return false;
         const entries = readdirSync(legacy);
         if (entries.length === 0 || isDir(next) && realpathSync(legacy) === realpathSync(next)) return false;
-        return !entries.every((entry) => entry === "bridges" || entry === "state-merge-backups" || COPIES.includes(entry) && same(join(legacy, entry), join(next, entry)));
+        const merged = [legacy, next].every((dir) => existsSync(join(dir, "state-merge.json")));
+        const copy = (entry) => merged ? [...COPIES, ...SHARED].some((name) => entry === name || entry.startsWith(name + ".") && entry.endsWith(".tmp")) || entry === "account-move.json.lock"
+          : COPIES.includes(entry) && same(join(legacy, entry), join(next, entry));
+        return !entries.every((entry) => entry === "bridges" || entry === "state-merge-backups" || copy(entry));
       } catch { return false; }
     };
     const base = env.XDG_CONFIG_HOME || join(homedir(), ".config");
@@ -354,7 +358,7 @@ EOF
 # herdr's checkout stays at the version first installed while Settings → Updates runs newer releases, so
 # the launcher finds the release that runs, as running_code does below (release_js, which the launcher
 # carries), and runs every command but start and stop there: status and the usage then name that
-# release, and a checkout from before `link`, `tui` or `join` still has them. start and stop stay with
+# release, and a checkout from before `link` or `join` still has them. start and stop stay with
 # the checkout, which starts that release's server and finds it by its own path. Where the release that
 # runs lacks a command too, the launcher says to update.
 # The launcher's own function stays indented: a closing brace in column 0 would end launcher_text for the tests
@@ -434,12 +438,6 @@ case "${1:-}" in
       set -- link "$@"
     else
       echo "ovis: this Ovis is from before it could add a PC to an account. Update it in Settings → Updates, then run this again" >&2
-      exit 1
-    fi
-    ;;
-  tui)
-    if ! grep -qs '"tui"' "$code/scripts/plugin.ts"; then
-      echo "ovis: this Ovis is from before ovis tui. Update it in Settings → Updates, then run this again" >&2
       exit 1
     fi
     ;;

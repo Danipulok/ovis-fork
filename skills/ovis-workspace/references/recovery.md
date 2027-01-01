@@ -1,60 +1,48 @@
 # Recovering work
 
-Recover your own work without asking. A missing answer can mean that the action already happened, so look before you write.
+An unanswered write may have succeeded. Read the task or job on the original PC.
+For `tasks.start`, `tasks.assign` and `jobs.start`, reuse identical input and the
+original key only within the journal's 24-hour retention window. An expired key can
+launch new work. If the record is missing or expired, inspect the original worker
+or output before resubmitting. Check the effect of other writes before retrying.
 
-| What happened | What to do |
+| Event | Recovery |
 | --- | --- |
-| A call lost its reply | Look up the original task or job by its ID on the same PC. Without an ID, send the exact same request with the same key, parent and identity, within the journal's 24 hours. |
-| `tasks.wait` or `jobs.wait` timed out | The work still runs. Wait again on the same ID. |
-| A task reads `unknown` | It may have been sent, or the host restarted. Read the worker's conversation. If your prompt is a turn there, follow it to its end. If it is still in the input box, see [below](#a-prompt-left-in-the-box). Never send it to a second worker. |
-| A worker's agent ended in the middle of the work | Read what it left in its folder first. Start a new agent there with that state in its brief. |
-| `tasks.cancel` or a closed view | The worker may still run. Check before you take over its files. |
-| A delegated session was cancelled after it was sent | It is released and still works. Read its conversation before you do the same work. |
-| A job on a restarted core, or a terminal you cannot verify | Leave it, and put it in the person's message. |
+| `ovis sdk follow` was cut off | Run the same follow command with the same IDs. |
+| `jobs.wait` timed out | Read or wait on the same job ID. It may still run. |
+| `host_restarted` | Follow the same task IDs. Workers can continue on their panes. |
+| `task_worker_gone` | Read the worker's folder and report before starting a replacement. |
+| A task is `unknown` | Read its conversation and input box. Never send the prompt twice. |
+| A closed view or `tasks.cancel` | Check the task state before taking over files. |
+| A job or terminal cannot be verified | Leave it unchanged and tell the person. |
 
-For a job, `jobs.list` has the last known states and `jobs.read` a fresh one. A cut-off tail is partial evidence: check the
-exit code, signal and expected files before you call a build successful.
+## Ovis restarts during a call
 
-A question, an approval or an unclear conversation is no lost reply: `ovis sdk guide orchestration`.
+The SDK handles restart waits. After `outcome_unknown`, perform the read named
+by the error. Never repeat a delegation on the strength of an in-memory key.
 
-## What an error means
-
-| `kind` or `code` | What to do |
+| Error | Action |
 | --- | --- |
-| `unreachable` | `ovis status` says whether this terminal's Ovis runs, and where. When it does not, tell the person: starting or restarting it is theirs. |
-| `unauthorized`, `token_required` | This Ovis wants a token your environment does not hold. Tell the person. |
-| `forbidden` with `read_only` | Your connection may only watch. Report what you read. |
-| `conflict` with `layout_not_saved` | The split's shell started but its place was not saved. Run `terminals.list`, and do not split again. |
-| `not_found` with `unknown_tool` | The installed `ovis` is older than this skill. `ovis sdk list` shows what it has. |
-| `workspace_not_found`, `pane_not_found` | The layout changed since your read. Read again, and do not pick another target. |
-| `timeout`, `outcome_unknown` | The change may have happened. Run `terminals.list` and see. For a task, see above. |
+| `unreachable` | Read `ovis status`; starting Ovis is the person's action. |
+| `unauthorized`, `token_required` | Tell the person that credentials are required. |
+| `network_forbidden` | Report the blocked connection; do not change the sandbox. |
+| `read_only` | Watch and report. Do not write. |
+| `layout_not_saved` | List terminals and do not split again. |
+| `unknown_tool` | Run `ovis sdk list`; the installed surface is older. |
+| `workspace_not_found`, `pane_not_found` | Read the layout again and do not choose another target. |
+| `timeout`, `outcome_unknown` | Read the named state before any retry. |
 
 ## A prompt left in the box
 
-A task can read `unknown` because its prompt was typed and not submitted. You may press Enter once, and only in a tab **you
-opened in this run**, whose pane ID your own call returned. A tab the person opened or chose goes into their message. The
-key itself checks nothing, so any doubt ends this, and the prompt is not sent again.
+Only in a tab you opened this run, use `sessions.list` to confirm the same idle
+worker and target. Check `sessions.read` back to the assignment. If the prompt
+already appears as a turn, follow that task. Otherwise read the live screen, even
+when the visible viewport is scrolled.
 
-1. Read `sessions.list`. The pane, `terminalId`, agent and `target` are the ones you assigned to, and the worker is idle.
-2. Read the conversation with `sessions.read` back to before the assignment, passing its `cursor` as `before` as far as that
-   takes. When your prompt is a turn anywhere, it was delivered: follow the task instead.
-3. Read the live screen. `detection` is what the agent draws now, even when someone scrolled up:
+```sh
+ovis sdk call terminals.read --input '{"paneId":"WORKER_PANE","source":"detection"}'
+```
 
-   ```sh
-   ovis sdk call terminals.read --input '{"paneId":"WORKER_PANE","source":"detection"}'
-   ```
-
-   Go on only when the input box holds your prompt from its first to its last word (the line Ovis adds with the task ID
-   included) and nothing else, and no question, approval, trust prompt or menu is open. A collapsed `[Pasted text]`, a box
-   cut off by the screen, or one extra word is not proof.
-4. Do step 1 and the read of step 3 again, right before the key. When both are unchanged, press it once:
-
-   ```sh
-   ovis sdk call terminals.keys --input '{"paneId":"WORKER_PANE","keys":["enter"]}'
-   ```
-
-5. Confirm in `sessions.read` that your prompt is now a turn, then follow the same task ID and the report file. The task
-   can stay `unknown` while the worker works.
-
-If one Enter changed nothing, leave the box as it is and name the tab in the person's message. Never press it twice, clear
-the box or type over it.
+Repeat the identity and live screen checks immediately before pressing Enter once.
+Require the complete, unchanged unsent prompt including the task ID, with no other
+text, card or menu. If anything is unclear, leave the tab for the person.

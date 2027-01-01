@@ -13,7 +13,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { importClosure, type FileImports } from "./ci-browser-parallel.ts";
+import { importClosure, type FileImports } from "./import-closure.ts";
 import { readTestTimings, suiteTestFiles, testFiles } from "./ci-test-timings.ts";
 import { refuseHeavyHere } from "./no-heavy-here.ts";
 import { planUnitBatches } from "./unit-batch.ts";
@@ -30,6 +30,7 @@ const WORKSPACE_PACKAGE_ROOTS: Readonly<Record<string, string>> = {
   "@ovis/mux": "packages/mux",
   "@ovis/protocol": "packages/protocol",
   "@ovis/sdk": "packages/sdk",
+  "@ovis/terminal": "packages/terminal",
 };
 
 const PILLAR_MATCHERS: Readonly<Record<DetPillar, RegExp>> = {
@@ -38,7 +39,7 @@ const PILLAR_MATCHERS: Readonly<Record<DetPillar, RegExp>> = {
   invariants:
     /^apps\/host\/(?:core\/(?:pending|composer|outcome-delivery|agent-input|session-manager|agent-controller)|services\/access\/|terminal\/(?:input-|typing-lease))/,
   contracts: /^(?:packages\/(?:protocol|sdk)\/|apps\/cli\/mcp-server)/,
-  wasm: /^(?:packages\/ghostty-wasm\/|apps\/web\/src\/lib\/ghostty\/)/,
+  wasm: /^(?:packages\/ghostty-wasm\/|packages\/terminal\/ghostty\/)/,
 };
 
 export interface DetSelectionOptions {
@@ -436,10 +437,10 @@ async function main(): Promise<void> {
 
   const freshnessPromise =
     args.freshness && !args.changed && args.pillars.includes("contracts")
-      ? Promise.all([runFreshnessCheck(cwd, "generate:types"), runFreshnessCheck(cwd, "generate:themes")])
+      ? runFreshnessCheck(cwd, "generate:types")
       : Promise.resolve(null);
 
-  const [pillarResults, freshnessResults] = await Promise.all([
+  const [pillarResults, types] = await Promise.all([
     Promise.all(groups.map((group) => runPillar(cwd, group.name, group.files, timings, perGroupWorkers, args.batchSize))),
     freshnessPromise,
   ]);
@@ -449,7 +450,7 @@ async function main(): Promise<void> {
   const totalPass = pillarResults.reduce((s, r) => s + r.pass, 0);
   const totalFail = pillarResults.reduce((s, r) => s + r.fail, 0);
   const totalSkip = pillarResults.reduce((s, r) => s + r.skip, 0);
-  const freshnessFailed = freshnessResults ? freshnessResults.some((r) => !r.ok) : false;
+  const freshnessFailed = types !== null && !types.ok;
 
   if (args.json) {
     console.log(
@@ -461,14 +462,7 @@ async function main(): Promise<void> {
           pass: totalPass,
           fail: totalFail,
           skip: totalSkip,
-          freshness: freshnessResults
-            ? {
-                typesOk: freshnessResults[0].ok,
-                typesMs: freshnessResults[0].durationMs,
-                themesOk: freshnessResults[1].ok,
-                themesMs: freshnessResults[1].durationMs,
-              }
-            : null,
+          freshness: types ? { typesOk: types.ok, typesMs: types.durationMs } : null,
           pillars: pillarResults.map(({ failureOutput: _out, ...rest }) => rest),
         },
         null,
@@ -482,13 +476,9 @@ async function main(): Promise<void> {
         `det[${r.name}]: ${r.pass} pass, ${r.fail} fail, ${r.skip} skip (${r.files} files in ${r.batches} batches, ${(r.durationMs / 1000).toFixed(2)}s)`,
       );
     }
-    if (freshnessResults) {
-      const [types, themes] = freshnessResults;
+    if (types) {
       if (!types.ok) console.error(types.output);
-      if (!themes.ok) console.error(themes.output);
-      console.log(
-        `det[freshness]: types=${types.ok ? "ok" : "FAIL"} (${(types.durationMs / 1000).toFixed(2)}s), themes=${themes.ok ? "ok" : "FAIL"} (${(themes.durationMs / 1000).toFixed(2)}s)`,
-      );
+      console.log(`det[freshness]: types=${types.ok ? "ok" : "FAIL"} (${(types.durationMs / 1000).toFixed(2)}s)`);
     }
     console.log(
       `det total: ${totalPass} pass, ${totalFail} fail, ${totalSkip} skip across ${totalFiles} files in ${(wallMs / 1000).toFixed(2)}s`,

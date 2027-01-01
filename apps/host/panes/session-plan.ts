@@ -3,8 +3,9 @@ import type { ConversationMetadata, HerdrPane, PaneContext, PlanStep, PlanSummar
 import type { ServedStatus } from "../approvals/codex-status.ts";
 import { rolloutThread } from "../agents/codex/codex.ts";
 import { planSummary } from "../../../packages/protocol/plans.ts";
-import { PLAN_BUDGET, planState, readPlan, type PlanSource } from "./session-plan-reader.ts";
+import { planState, readPlan, type PlanSource } from "./session-plan-reader.ts";
 import { plain } from "../agents/claude/claude-subagent-files.ts";
+import { PIECE, piece } from "../platform/pieces.ts";
 export { forgetPlans, readPlan, type PlanSource } from "./session-plan-reader.ts";
 
 export { planSummary } from "../../../packages/protocol/plans.ts";
@@ -26,9 +27,12 @@ export interface SessionPlanDeps {
 
 interface Tracked {
   key: string;
+  unnamedKey: string | undefined;
   at: number;
   where: { source: PlanSource; path: string } | null;
   sig: string | null;
+  /** So many bytes of its record were not read at the last look. */
+  unread: number;
   summary: PlanSummary | null;
   metadata: ConversationMetadata | null;
   context: PaneContext | null;
@@ -41,6 +45,8 @@ export class SessionPlans {
   private readonly looking = new Map<string, { key: string }>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
+  private due = false;
+  private reading = false;
   private readonly now: () => number;
 
   constructor(private readonly deps: SessionPlanDeps) {
@@ -50,7 +56,10 @@ export class SessionPlans {
   start(): void {
     this.stopped = false;
     if (this.timer !== null) return;
-    this.timer = setInterval(() => this.poll(), this.deps.pollMs ?? 2000);
+    this.timer = setInterval(() => {
+      if (this.reading) this.due = true;
+      else if (this.poll()) void this.catchUp();
+    }, this.deps.pollMs ?? 2000);
     this.timer.unref?.();
   }
 
@@ -76,7 +85,13 @@ export class SessionPlans {
 
   known(pane: HerdrPane): boolean {
     const tracked = this.panes.get(pane.pane_id);
-    return tracked?.where != null && tracked.key === keyOf(pane);
+    if (tracked?.where == null) return false;
+    const key = keyOf(pane);
+    if (tracked.key === key) return true;
+    // herdr-core's own row names no Claude session, only the roster's does: a row without one is
+    // the tracked pane while its terminal, agent and folder are the same. Tracking it again under
+    // its own key made the roster's row lose its plan each time an open plan list was read.
+    return pane.agent_session == null && tracked.unnamedKey === key;
   }
 
   /** Omission retains details on the wire. Explicitly clear them on a handoff,
@@ -112,7 +127,7 @@ export class SessionPlans {
     }
     if (pane.agent === "claude") {
       const path = this.deps.claudePath(pane.pane_id);
-      this.track(pane.pane_id, key, path === null ? null : { source: "claude-transcript", path });
+      this.track(pane.pane_id, key, path === null ? null : { source: "claude-transcript", path }, keyOf({ ...pane, agent_session: null }));
       return;
     }
     const tracked = this.panes.get(pane.pane_id);
@@ -129,18 +144,41 @@ export class SessionPlans {
     }
   }
 
-  private track(paneId: string, key: string, where: { source: PlanSource; path: string } | null): void {
+  private track(paneId: string, key: string, where: { source: PlanSource; path: string } | null, unnamedKey?: string): void {
     const current = this.panes.get(paneId);
     const same = current !== undefined && current.where?.path === where?.path && current.where?.source === where?.source;
     const sameSession = same && current.key === key;
-    this.panes.set(paneId, { key, at: this.now(), where, sig: sameSession ? current.sig : null, summary: same ? current.summary : null, metadata: sameSession ? current.metadata : null, context: sameSession ? current.context : null });
+    this.panes.set(paneId, { key, unnamedKey, at: this.now(), where, sig: sameSession ? current.sig : null, unread: same ? current.unread : 0, summary: same ? current.summary : null, metadata: sameSession ? current.metadata : null, context: sameSession ? current.context : null });
     if (current && !same && current.summary !== null) this.deps.onChange(paneId, null);
     if (current && !sameSession && current.context !== null) this.deps.onContext?.(paneId, null);
   }
 
-  poll(): void {
-    const budget = { left: PLAN_BUDGET };
-    for (const [paneId, tracked] of this.panes) {
+  /**
+   * What a look left unread, a piece after the other: after a start that is every transcript from its beginning. Nobody waits
+   * for it, so it rests after each for as long as that took, and holds up nobody else who reads.
+   */
+  private async catchUp(): Promise<void> {
+    this.reading = true;
+    try {
+      for (let more = true; (more || this.due) && !this.stopped;) {
+        more = await piece(() => {
+          if (this.stopped) return false;
+          // while a long one is read, the others are looked at as often as ever
+          const on = !this.due;
+          this.due = false;
+          return this.poll(on);
+        }, true);
+      }
+    } finally { this.reading = false; }
+  }
+
+  /** Reads a piece of what is new, the least first, and says whether there is more. `on`: only goes on with what the last looks found. */
+  poll(on = false): boolean {
+    const budget = { left: PIECE };
+    let more = false;
+    for (const [paneId, tracked] of [...this.panes].sort(([, a], [, b]) => a.unread - b.unread)) {
+      if (on && (tracked.where === null || tracked.sig !== null)) continue;
+      if (on && budget.left <= 0) return true;
       if (tracked.where === null) {
         tracked.metadata = null;
         this.tellSummary(paneId, tracked, null);
@@ -149,7 +187,10 @@ export class SessionPlans {
         const sig = stat === null ? null : `${stat.id}:${stat.size}`;
         if (sig === null || sig !== tracked.sig) {
           const read = planState(tracked.where.source, tracked.where.path, budget);
-          if (!read.behind) tracked.sig = sig;
+          tracked.unread = read.unread;
+          tracked.sig = read.behind ? null : sig;
+          // one that cannot be read now is tried at the next look
+          if (read.behind && budget.left < PIECE) more = true;
           if (read.steps !== null || !read.behind) {
             tracked.metadata = read.metadata;
             this.tellSummary(paneId, tracked, planSummary(read.steps));
@@ -158,6 +199,7 @@ export class SessionPlans {
       }
       this.tellContext(paneId, tracked);
     }
+    return more;
   }
 
   private tellSummary(paneId: string, tracked: Tracked, summary: PlanSummary | null): void {

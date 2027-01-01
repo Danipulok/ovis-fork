@@ -14,16 +14,15 @@
     "apps/cli": {
       "apps/host": [
         "**"
-      ],
-      "apps/tui": [
-        "**"
       ]
     },
     "apps/desktop": {
+      "apps/cli": [
+        "setup.ts",
+        "setup/**"
+      ],
       "apps/host": [
-        "platform/legacy-env.ts",
-        "platform/native-binary.ts",
-        "services/desktop-activity.ts"
+        "herdr-core/install.ts"
       ]
     }
   },

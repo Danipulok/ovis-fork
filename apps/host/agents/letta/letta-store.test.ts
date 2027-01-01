@@ -8,6 +8,7 @@ import { join } from "node:path";
 import * as herdr from "../../herdr/client.ts";
 import * as lettaStore from "./letta-store.ts";
 import { isLettaProcess, type LettaProcess, lettaBinding, paneLettaProcess, lettaInStartFolder, lettaLocalOwner, lettaRecordOwned, lettaOpenedSessions, lettaSessionOf, lettaTranscriptFor, lettaTranscriptHeld, lettaTranscriptPath, parseEnviron, resolveLettaTranscript } from "./letta-store.ts";
+import { itself } from "../../../../packages/agents/homes.fixture.ts";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 
 // Recorded from letta-code 0.34.27 in an isolated herdr session (local backend, herdr's Letta
@@ -155,6 +156,21 @@ describe("Letta conversation binding", () => {
 
   test("a pid whose live command line is not the letta herdr reported is someone else's: its start and environment are not read", async () => {
     expect(await paneLettaProcess("w1:p1", { pane_id: "w1:p1", foreground_processes: [{ pid: process.pid, name: "letta", argv: ["letta"], cwd: root }] } as never)).toBeNull();
+  });
+
+  test.skipIf(process.platform !== "linux")("an empty argument of the live command line counts, the last one too", async () => {
+    const argv = ["letta", "-c", "echo; read -r _", "sh", "", ""];
+    const child = Bun.spawn(["/bin/sh", ...argv.slice(1)], { argv0: "letta", stdin: "pipe", stdout: "pipe" });
+    try {
+      await child.stdout.getReader().read();
+      const reported = (words: string[]) => paneLettaProcess("w1:p1", { pane_id: "w1:p1", foreground_processes: [{ pid: child.pid, name: "letta", argv: words, cwd: root }] } as never);
+      expect(await reported(argv)).toMatchObject({ pid: child.pid, argv, verified: true });
+      expect(await reported(argv.slice(0, -1))).toBeNull();
+      expect(await reported(argv.filter(Boolean))).toBeNull();
+    } finally {
+      await child.stdin.end();
+      await child.exited;
+    }
   });
 
   test("without a report, a letta that picked its conversation itself, or saves none, binds nothing", async () => {
@@ -890,6 +906,7 @@ describe("Letta conversation binding", () => {
     const rpc = spyOn(herdr, "herdrRpc").mockImplementation(async () => ({}) as never);
     const resolve = (target: HerdrPane) => resolveLettaTranscript(target, [target]);
     try {
+      for (const one of [child, movedIn]) itself(one);
       const bound = pane("w1:p1", "local-conv-1", project);
       const path = lettaTranscriptPath(join(config, "transcripts"), AGENT, "local-conv-1");
       expect(await resolve(bound)).toBeNull();
