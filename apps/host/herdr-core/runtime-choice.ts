@@ -171,8 +171,6 @@ export async function detectRuntime(options: DetectOptions): Promise<{ runtime: 
  */
 export function runtimeLock(env: Env = process.env, platform: NodeJS.Platform = process.platform, managed?: boolean, ipc = typeof process.send === "function"): RuntimeLock | null {
   managed ??= env["OVIS_MANAGED"] === "1" && env["OVIS_RUNTIME_SWITCH"] === "1" && ipc;
-  // the desktop app sets OVIS_RUNTIME=herdr-core for its own server (apps/desktop/src/children.ts serverEnv)
-  if (env["OVIS_DESKTOP_APP"] === "1") return "desktop";
   if (environmentRuntime(env) !== undefined) return "env";
   if (!managed) return "unmanaged";
   if (!servesCore(platform)) return "platform";
@@ -194,6 +192,17 @@ export interface RuntimeService {
    * and only after the launcher (if any) has taken the server, so the read never counts against its start check.
    */
   up?: () => void;
+}
+
+/** A switch ends the server. Prepare the command while it is still here, then check again in case a move started. */
+export async function requestRuntimeSwitch(service: RuntimeService, target: unknown, moving: () => boolean, giveCommand?: () => Promise<void>): Promise<SwitchAnswer> {
+  const busy = { ok: false, status: 409, code: "runtime_switching", message: "a move to herdr-core is waiting or running" } as const;
+  if (moving()) return busy;
+  if (giveCommand && target === "herdr-core" && !service.switching?.() && service.facts().switch_to === target) {
+    await giveCommand();
+    if (moving()) return busy;
+  }
+  return service.request(target);
 }
 
 export interface RuntimeServiceOptions {
@@ -246,7 +255,7 @@ export function runtimeService(options: RuntimeServiceOptions): RuntimeService {
     request: (target) => {
       if (target !== "herdr" && target !== "herdr-core") return { ok: false, status: 400, code: "invalid_runtime", message: "runtime must be herdr or herdr-core" };
       const now = facts();
-      if (now.locked !== null) return { ok: false, status: 409, code: "runtime_locked", message: now.locked === "desktop" ? "the desktop app always serves its own herdr-core" : now.locked === "env" ? "OVIS_RUNTIME in the server's environment decides the runtime" : now.locked === "unmanaged" ? "this server was not started by Ovis's launcher, so it cannot restart itself" : `herdr-core is not served on ${platform}` };
+      if (now.locked !== null) return { ok: false, status: 409, code: "runtime_locked", message: now.locked === "env" ? "OVIS_RUNTIME in the server's environment decides the runtime" : now.locked === "unmanaged" ? "this server was not started by Ovis's launcher, so it cannot restart itself" : `herdr-core is not served on ${platform}` };
       if (requested || options.accepted?.() === false) return { ok: false, status: 409, code: "runtime_switching", message: requested ? "the server is already restarting on another runtime" : "the server is still starting; switch once it is up" };
       if (now.switch_to !== target) {
         const version = target === "herdr-core" ? options.core()?.version : null;

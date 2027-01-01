@@ -33,7 +33,6 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq unzip xz-utils tar ffmpeg python3 tini \
       openssh-client openssh-server iproute2 binutils tmux procps \
- && mkdir -p /run/sshd \
  && rm -rf /var/lib/apt/lists/*
 
 # Install fixed Bun and Node releases system-wide so the unprivileged runner can use them.
@@ -109,7 +108,7 @@ RUN for version in ${PLAYWRIGHT_VERSIONS}; do \
  && chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}" \
  && rm -rf /root/.bun /root/.cache /var/lib/apt/lists/*
 
-# Rust for the Rust PTY host job and for the static (musl) Linux PTY host a remote bundle carries (scripts/pty-sidecar.ts
+# Rust for the Rust PTY host job and for the static (musl) Linux PTY host a release carries (scripts/pty-sidecar.ts
 # build linux-x64, so its target is installed here), after every other tool so a change here reuses the layers before
 # it. The toolchain is root's and read-only to jobs; cargo keeps a job's registry downloads in the runner's own
 # ~/.cargo (CARGO_HOME is left unset), which ends with the container. gcc links.
@@ -128,15 +127,6 @@ RUN apt-get update \
  && chmod -R a+rX /opt/rustup /opt/cargo \
  && rustc --version && cargo --version && cargo fmt --version && cargo clippy --version \
  && rustup target list --installed | grep -qx x86_64-unknown-linux-musl
-
-# Pre-baked checksum-pinned static ffmpeg archive for scripts/ci-ffmpeg.sh so self-hosted
-# browser-other shards skip 40 MB GitHub downloads (ci-ffmpeg.sh still verifies sha256sum every run).
-RUN mkdir -p /opt/ffmpeg-static/b6.1.1 \
- && curl -fsSL --retry 3 \
-      "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz" \
-      -o /opt/ffmpeg-static/b6.1.1/ffmpeg.gz \
- && echo "bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa  /opt/ffmpeg-static/b6.1.1/ffmpeg.gz" | sha256sum -c - \
- && chmod -R a+rX /opt/ffmpeg-static
 
 # Jobs check out under /w: check.ts puts herdr's socket under the workspace's .ci/, and a unix
 # socket path is limited to about 100 bytes (the default _work under actions-runner is too long).

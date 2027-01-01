@@ -5,15 +5,17 @@ import { OVIS_CODEX_SOURCE } from "../../../packages/protocol/live-session.ts";
 import { servesCommands } from "../approvals/codex.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import { codexResumeObservation } from "../agents/codex/codex-resume-hint.ts";
-import { codexDisplayProcess, codexDisplayRollout } from "../agents/codex/codex-display.ts";
+import { codexDisplayProcess, codexDisplayRollout, codexStays, codexThreadView, namesRollout } from "../agents/codex/codex-display.ts";
 import { statusContradicts } from "../agents/codex/codex-display-status.ts";
 import { loadedCodexView, type LoadedView } from "../agents/codex/codex-display-store.ts";
 import { UUID } from "../agents/codex/codex-transcript-parser.ts";
-import { answerVersion, type ConversationPage, HistoryChanged, type RecognizedConversation } from "../agents/common/conversation-shared.ts";
-import { herdrSocketPath, sessionSnapshot } from "../herdr/client.ts";
+import { answerVersion, type ConversationPage, ConversationReadPending, HistoryChanged, type RecognizedConversation } from "../agents/common/conversation-shared.ts";
+import { herdrSocketPath, paneGet, sessionSnapshot } from "../herdr/client.ts";
 import { hcMachine } from "../herdr-core/runtime.ts";
-import { processStartedAt } from "../platform/process-start.ts";
+import { processAlive, processStartedAt } from "../platform/process-start.ts";
 import { transcriptPage } from "./transcript-pages.ts";
+import type { CodexChat } from "../dialogs/codex-side-chat.ts";
+import { noteCodexChat } from "./codex-chat-shown.ts";
 import { forgets, forgottenSince, rememberCodexPreviewTarget, rememberPaneRead } from "./transcript-state.ts";
 import { pageFile, readSettled, transcriptStream } from "./transcript-stream.ts";
 import { rolloutHeader } from "../agents/codex/codex-rollout-paths.ts";
@@ -50,13 +52,13 @@ type PageRead = { answer: ReturnType<typeof selectedPage>; file: FileStat; initi
 
 /**
  * One checked read of the pane's page: `page` when the file stood still through it, `grew` when only its size moved on
- * (the same file, longer, and nothing that asks for the strict rule), null otherwise.
+ * (the same file, longer), null otherwise.
  */
 async function pageOnce(paneId: string, page: ConversationPage, live: () => boolean, inspect: () => Promise<DisplayFile | null>, first?: DisplayFile):
   Promise<({ kind: "page" | "grew"; grown: FileStat } & PageRead) | null> {
   const initial = await inspect();
   if (!initial || !live() || (first && !sameDisplay(initial, first))) return null;
-  const read = await readSettled({ path: initial.path, checkWindow: false, noLinks: true, live }, () => {
+  const read = await readSettled({ path: initial.path, noLinks: true, live }, () => {
     rememberPaneRead(paneId, initial.path);
     return { answer: selectedPage(initial, initial.home, page), file: fstatSync(pageFile!.fd) };
   });
@@ -69,28 +71,44 @@ async function pageOnce(paneId: string, page: ConversationPage, live: () => bool
   const after = await stat(now.path);
   if (!live() || after.dev !== file.dev || after.ino !== file.ino) return null;
   if (after.size === file.size && after.ctimeMs === file.ctimeMs) return { kind: "page", answer, file, initial, grown: after };
-  const strict = now.parent || page.before !== undefined || page.since !== undefined || after.size <= file.size || born(after) !== born(file);
-  return strict ? null : { kind: "grew", answer, file, initial, grown: after };
+  return after.size > file.size && born(after) === born(file) ? { kind: "grew", answer, file, initial, grown: after } : null;
 }
 
 const born = (info: { birthtimeMs: number }) => info.birthtimeMs > 0 ? info.birthtimeMs : null;
 
+/**
+ * A file that is still the pane's own but grew through every read proves no page, yet the conversation is there. On
+ * ConversationReadPending Chat keeps what it shows and asks again, where a null would empty it (#6973): only for a reader
+ * of this very history, which its history_id says, or the cursor its page was found by. One that shows another history
+ * lets go of it, and one that names none may show another: null, as for Agy (conversation.ts).
+ */
+function stillGrowing(page: ConversationPage, ...read: PageRead[]): null {
+  if (page.history_id !== undefined && read.some(({ answer }) => answer.history_id !== page.history_id)) throw new HistoryChanged();
+  if (page.history_id === undefined && page.before === undefined && page.since === undefined && page.from === undefined) return null;
+  throw new ConversationReadPending();
+}
+
+/** The page of a file that stood still through its read, and null when the pane shows no conversation that is proven. */
 async function checkedPage(paneId: string, page: ConversationPage, live: () => boolean, inspect: () => Promise<DisplayFile | null>) {
   const first = await pageOnce(paneId, page, live, inspect);
   if (first?.kind !== "grew") return first?.answer ?? null;
+  // a side chat, and a page that starts or ends at a cursor, is not read again at once
+  if (first.initial.parent || page.before !== undefined || page.since !== undefined) return stillGrowing(page, first);
   // Codex at work appends to its rollout as it is read (#6973). The same file grown is read once more, all of it checked
   // as before; that read stands only if nothing moved through it, the file is still the one first read (inode, birth,
-  // thread), and the turns first read come back unchanged in it, the last one only grown
+  // thread), and the turns first read come back unchanged in it, but for what was added to the last one
   const thread = rolloutHeader(first.initial.path)?.id;
   const again = await pageOnce(paneId, page, live, inspect, first.initial);
-  if (again?.kind !== "page" || thread === undefined || again.file.dev !== first.file.dev || again.file.ino !== first.file.ino
+  if (!again || thread === undefined || again.file.dev !== first.file.dev || again.file.ino !== first.file.ino
     || born(again.file) !== born(first.file) || again.file.size < first.grown.size || rolloutHeader(again.initial.path)?.id !== thread) return null;
-  return extendedBy(first.answer.turns, again.answer.turns) ? again.answer : null;
+  if (again.kind === "grew" || !extendedBy(first.answer.turns, again.answer.turns)) return stillGrowing(page, first, again);
+  return again.answer;
 }
 
 /**
  * Whether `later` (a page read after `turns`, of the same window) shows the turns of `turns` it still holds unchanged,
- * in order and from its first, the last one only grown. A window moved past all of them proves nothing: false.
+ * in order and from its first, the last one only grown: more parts, more of its last text, or the output of a call that
+ * had none yet. A window moved past all of them proves nothing: false.
  */
 function extendedBy(turns: readonly ConversationTurn[], later: readonly ConversationTurn[]): boolean {
   if (turns.length === 0) return true;
@@ -105,6 +123,9 @@ function extendedBy(turns: readonly ConversationTurn[], later: readonly Conversa
   if (now.role !== last.role || now.ts !== last.ts || now.parts.length < last.parts.length) return false;
   return last.parts.every((part, at) => {
     const grown = now.parts[at]!;
+    if (part.kind === "tool" && grown.kind === "tool" && part.state === "pending" && grown.state === undefined) {
+      return grown.call_id === part.call_id && grown.name === part.name && grown.summary === part.summary && grown.input === part.input;
+    }
     if (at < last.parts.length - 1 || part.kind !== "text" || grown.kind !== "text") return same(part, grown);
     return grown.text.startsWith(part.text) && same({ ...part, text: "" }, { ...grown, text: "" });
   });
@@ -121,13 +142,38 @@ function displayGuard(paneId: string, terminalId: string, socket: string) {
   return { live, accepts, hint: hint?.threadId ? hint : null };
 }
 
+/** Resolve the main thread independently of message text. Keep this binding
+ * local to one read, so a reused pane or a switch invalidates the result.
+ * Where nothing proves the thread that is named, tell whether it is the one
+ * of a record. Null says only that no thread can be read now: a process that
+ * has ended since it was asked for names none any more. */
+export async function codexDisplayedThread(paneId: string, pid: number) {
+  const socket = herdrSocketPath(), pane = await paneGet(paneId, socket), terminal = pane.terminal_id;
+  const guard = displayGuard(paneId, terminal, socket);
+  const isHere = (current: HerdrPane) => !terminal.includes("/") && current.terminal_id === terminal && current.agent_session?.source !== OVIS_CODEX_SOURCE && guard.live();
+  const inspect = async (current: HerdrPane) => {
+    const view = isHere(current) ? await codexThreadView(current, guard.hint, pid) : null;
+    if (!isHere(current)) return null;
+    return view && { ...view, path: view.item !== null && guard.accepts(view.pid) ? view.path : undefined };
+  };
+  const first = await inspect(pane);
+  if (first === null && !processAlive(pid)) return { names: () => false, check: async () => false };
+  if (!first) return first;
+  const check = async () => {
+    const current = await paneGet(paneId, socket), now = await inspect(current);
+    if (!now) return now === null && isHere(current) && await codexStays(current, first);
+    return now.pid === first.pid && now.birth === first.birth && (now.path && first.path ? now.path === first.path : now.item === first.item);
+  };
+  return first.path ? { record: first.path, listed: first.listed!, check } : { names: (record: string) => namesRollout(first.item, record), check };
+}
+
 /** Keep this fallback out of paneTranscript, which selects files for prompts and command outcomes. */
 export async function codexDisplayPage(pane: HerdrPane, page: ConversationPage, home: string | undefined, socket: string): Promise<RecognizedConversation | null> {
   const { pane_id: paneId, terminal_id: terminalId } = pane;
   const { live, accepts, hint } = displayGuard(paneId, terminalId, socket);
   if (terminalId.includes("/") || !live()) return null;
   let first = true;
-  let selected: { home: string; path: string } | undefined;
+  let selected: { home: string; path: string } | undefined, shows: CodexChat = "main";
   const answer = await checkedPage(paneId, page, live, async () => {
     const current = first ? pane : (await sessionSnapshot()).panes.find(p => p.pane_id === paneId);
     first = false;
@@ -135,6 +181,7 @@ export async function codexDisplayPage(pane: HerdrPane, page: ConversationPage, 
     const match = await codexDisplayRollout(current, hint, home);
     if (!match || !live() || !accepts(match.pid)) return null;
     selected = match;
+    shows = match.view?.parent ?? match.side ? "side" : "main";
     if (match.view) return { ...match, ...match.view, terminal: terminalId };
     if (!match.side) return { ...match, terminal: terminalId, parent: null };
     const side = await loadedCodexView(match.home, match.side);
@@ -142,6 +189,7 @@ export async function codexDisplayPage(pane: HerdrPane, page: ConversationPage, 
     return { ...match, ...side, terminal: terminalId };
   });
   if (answer && selected) rememberCodexPreviewTarget(paneId, terminalId, socket, selected.home, selected.path, answer);
+  if (answer) noteCodexChat(paneId, terminalId, shows);
   return answer && { ...answer, screen: true, version: answerVersion(answer.version, "codex-screen") };
 }
 

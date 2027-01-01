@@ -1,5 +1,6 @@
-import { BROWSER_REFUSALS } from "../protocol/browser-panel.ts";
+import { BROWSER_CONTROL_END_REASONS, BROWSER_NOT_STARTED, BROWSER_REFUSALS, ELEMENT_REFUSALS, FIELD_NOT_REPLACED, FILE_NOT_GIVEN, isBrowserRefusal, isUnloaded, PAGE_REFUSALS } from "../protocol/browser-panel.ts";
 import { DELEGATION_REFUSALS } from "../protocol/delegation.ts";
+import { TASK_REPORT_REFUSALS } from "../protocol/native-task.ts";
 import { CODEX_BUSY_MESSAGE, CODEX_TARGET_REFUSALS } from "../protocol/submit.ts";
 
 /** Structured error categories shared across HTTP host APIs and local hc connections. */
@@ -26,6 +27,8 @@ export interface OvisErrorOptions {
   readonly retryable?: boolean | undefined;
   readonly details?: Readonly<Record<string, unknown>> | undefined;
   readonly upstream?: boolean | undefined;
+  /** The SDK wrote `message` and `hint` itself, so an `upstream` failure may show them. */
+  readonly ownWords?: boolean | undefined;
   readonly cause?: unknown;
 }
 
@@ -55,7 +58,7 @@ const HOST_ERROR_CODES: ReadonlySet<string> = new Set([
   "machine_offline", "watch_roster_unsupported", "pc_update_required", "invalid_query", "invalid_arguments",
   "method_not_allowed", "stale_revision", "file_busy", "pane_not_found", "workspace_not_found", "conflict", "layout_not_saved",
   // the SDK's own name for a terminal refusal that came without a code
-  "submit_refused", "agent_not_ready", "agent_blocked", "pasted_not_sent", "submit_changed", "pending_target_changed", "session_target_unsupported",
+  "submit_refused", "agent_not_ready", "agent_blocked", "agent_locked", "pasted_not_sent", "submit_changed", "pending_target_changed", "session_target_unsupported",
   "prompt_changed", "invalid_answer", "reply_unconfirmed",
   "no_model_control", "model_in_terminal", "invalid_model_choice", "model_change_failed", "session_history_busy", "session_in_use",
   "invalid_job", "job_target_changed", "job_busy", "job_missing", "job_unavailable", "job_limit", "job_starting", "job_key_reused",
@@ -78,7 +81,13 @@ function ownProperty(obj: Readonly<Record<string, unknown>>, key: string): unkno
   return Object.hasOwn(obj, key) ? obj[key] : undefined;
 }
 
-function safeHttpErrorMessage(status: number, kind: OvisErrorKind): string {
+/** The protocol's own sentences, of which each says more than its code: any other text of a host stays out. */
+const SENTENCES: readonly string[] = [...Object.values(TASK_REPORT_REFUSALS), ...Object.values(BROWSER_CONTROL_END_REASONS), ...BROWSER_NOT_STARTED, ...Object.values(FILE_NOT_GIVEN), ...Object.values(ELEMENT_REFUSALS), ...Object.values(FIELD_NOT_REPLACED), ...Object.values(PAGE_REFUSALS)];
+const refusal = (code: string, upstream: unknown): string | undefined => SENTENCES.find((text) => text === upstream) ?? (typeof upstream === "string" && isUnloaded(upstream) ? upstream : undefined) ?? (isBrowserRefusal(code) ? BROWSER_REFUSALS[code].message : undefined);
+
+function safeHttpErrorMessage(status: number, kind: OvisErrorKind, code: string, upstream?: unknown): string {
+  const known = refusal(code, upstream);
+  if (known) return known;
   switch (kind) {
     case "unauthorized":
       return `Authentication required (HTTP ${status}).`;
@@ -157,6 +166,7 @@ export class OvisError extends Error {
   readonly retryable: boolean;
   readonly details: Readonly<Record<string, unknown>> | undefined;
   readonly upstream: boolean;
+  readonly ownWords: boolean;
 
   constructor(options: OvisErrorOptions) {
     super(options.message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -167,6 +177,7 @@ export class OvisError extends Error {
     this.retryable = options.retryable ?? defaultRetryable(options.kind);
     this.details = options.details;
     this.upstream = options.upstream === true;
+    this.ownWords = options.ownWords ?? !this.upstream;
   }
 
   toJSON(): SerializedOvisError {
@@ -194,10 +205,10 @@ export function toSafeErrorPayload(error: OvisError): SafeSerializedOvisError {
   const status = typeof rawStatus === "number" && Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
     ? rawStatus
     : undefined;
-  const message = error.upstream
-    ? (status !== undefined ? safeHttpErrorMessage(status, error.kind) : safeKindMessage(error.kind, code, error.message))
+  const message = !error.ownWords
+    ? (status !== undefined ? safeHttpErrorMessage(status, error.kind, code, error.message) : safeKindMessage(error.kind, code, error.message))
     : error.message;
-  const hint = !error.upstream && error.hint !== undefined ? error.hint : undefined;
+  const hint = error.ownWords && error.hint !== undefined ? error.hint : undefined;
   return {
     kind: error.kind,
     code,
@@ -240,11 +251,13 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 /** Converts an HTTP error response status and parsed body into a normalized `OvisError` without forwarding raw upstream text or diagnostic fields. */
 export function fromHttpError(status: number, body: unknown, fallbackMessage?: string): OvisError {
   let code = `http_${status}`;
+  let upstream: unknown;
 
   if (isPlainRecord(body)) {
     const rawError = ownProperty(body, "error");
     const inner = isPlainRecord(rawError) ? rawError : body;
     code = knownUpstreamCode(ownProperty(inner, "code"), HOST_ERROR_CODES, code);
+    upstream = ownProperty(inner, "message");
   }
 
   let kind: OvisErrorKind;
@@ -280,7 +293,7 @@ export function fromHttpError(status: number, body: unknown, fallbackMessage?: s
   return new OvisError({
     kind,
     code,
-    message: fallbackMessage ?? safeHttpErrorMessage(status, kind),
+    message: fallbackMessage ?? safeHttpErrorMessage(status, kind, code, upstream),
     retryable: defaultRetryable(kind),
     details: { status },
     upstream: true,

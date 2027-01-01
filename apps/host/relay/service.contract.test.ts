@@ -1,18 +1,17 @@
 import { afterEach, expect, it, spyOn } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { startBunRelay } from "../../relay/bun.ts";
-import { Room } from "../../relay/core.ts";
+import { Room } from "../../relay/room.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { importPublicKey, openClientSecureChannel } from "../../../packages/mux/relay-e2ee.ts";
 import type { Transport } from "../../../packages/mux/relay-e2ee.ts";
 import { decodeOffer } from "../../../packages/mux/relay-offer.ts";
-import { fetchMachines } from "../../web/src/lib/api.ts";
-import { openRelayChannel } from "../../web/src/lib/relay/channel.ts";
-import { openRelayTransport } from "../../web/src/lib/relay/transport.ts";
-import { nativeTransport, setTransport } from "../../web/src/lib/transport.ts";
+import { openRelayChannel } from "../../web/bridge/lib/relay/channel.ts";
+import { openRelayTransport } from "../../web/bridge/lib/relay/transport.ts";
 import type { RelayDevice, RelayDeviceStore } from "../../../packages/mux/relay-device.ts";
+import type { Machine } from "../../../packages/protocol/machines.ts";
 import type { RelayOffer } from "../../../packages/mux/relay-offer.ts";
 import { MuxEngine } from "../../../packages/mux/relay-mux-engine.ts";
 import type { HttpRequest, SessionFrame } from "../../../packages/mux/relay-mux-engine.ts";
@@ -831,6 +830,15 @@ it("fails closed on corrupt saved state and on an unreadable identity", async ()
   expect(f.attempts).toBe(0);
 });
 
+it.skipIf(process.platform === "win32")("says why the relay does not start when identity.json is a broken link", async () => {
+  const f = await fixture();
+  mkdirSync(join(f.stateDir, "relay"), { recursive: true });
+  symlinkSync(join(f.stateDir, "not-mounted", "identity.json"), relayIdentityPath(f.stateDir));
+  expect((await f.request("/start", "POST")).status).toBe(409);
+  expect(f.service.status()).toMatchObject({ phase: "off", blocked: "identity_unreadable", error_code: "identity_unreadable", error: "identity_unreadable: the file is a broken link" });
+  expect(f.attempts).toBe(0);
+});
+
 it("reads a start that failed before any link existed as off, with the reason, and a later start retries", async () => {
   const f = await fixture();
   loadRelayIdentity(f.stateDir);
@@ -1448,9 +1456,8 @@ it("machine profile lists itself alone, with its terminals, to the app reading i
   const offer = await f.offer();
   const transport = await openRelayTransport(offer, { store: new MemoryStore(), openChannel: (opened, options) => openRelayChannel(opened, { ...options,
     socket: (url) => { const target = new URL(url); return new WebSocket(`ws://127.0.0.1:${f.localRelay.port}${target.pathname}${target.search}`); } }) });
-  cleanup.push(() => { setTransport(nativeTransport); transport.close(); });
-  setTransport(transport);
-  const machines = await fetchMachines();
+  cleanup.push(() => { transport.close(); });
+  const { machines } = await (await transport.fetch("/api/machines")).json() as { machines: Machine[] };
   expect(machines.map(({ id, name, kind, state, error, server_id }) => ({ id, name, kind, state, error, server_id })))
     .toEqual([{ id: "local", name: hostname(), kind: "local", state: "connected", error: null, server_id: offer.server_id }]);
   expect(machines[0]!.snapshot?.workspaces.map((workspace) => workspace.workspace_id)).toContain(made.workspace.workspace_id);
@@ -1461,7 +1468,7 @@ it("machine profile refuses its closed controls to a device through the relay wi
   const f = await machineFixture();
   await f.start();
   const peer = await client(f, await f.offer());
-  for (const target of ["/api/herdr/update", "/api/runtime/move", "/api/portal/start", "/api/machines", "/api/fleet/enable", "/api/bridge"]) {
+  for (const target of ["/api/herdr/update", "/api/runtime/move", "/api/machines", "/api/fleet/enable"]) {
     const response = await peer.http(target, { method: "POST", headers: [["x-herdr-update", "1"]] });
     expect([target, response.status, (await response.json() as { error: { code: string } }).error.code]).toEqual([target, 409, "machine_profile"]);
   }

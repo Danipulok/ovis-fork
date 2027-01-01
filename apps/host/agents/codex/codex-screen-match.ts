@@ -115,6 +115,7 @@ function codexShownText(nodes: InlineNode[], hiddenTargets?: ReadonlySet<string>
       if (label?.trim() && (hiddenTargets === "web"
         ? node.type === "link" && label !== target && /^https?:\/\//i.test(target)
         : node.type === "file" && hiddenTargets?.has(target))) return { type: "text", value: label };
+      if (label === target && node.type === "file" && /^sandbox:/i.test(target)) return node;
       if (label === target) return { type: "text", value: `${label} (${target})` };
     }
     if (node.type === "strong" || node.type === "em" || node.type === "del") return { ...node, children: node.children.map(rendered) };
@@ -126,10 +127,8 @@ function codexShownText(nodes: InlineNode[], hiddenTargets?: ReadonlySet<string>
 export function completedAnswerMatches(answer: string, screen: string, hiddenTargets?: ReadonlySet<string> | "web", clipped = false): boolean {
   if (!clipped && completedRowsMatch(answer, screen)) return true;
   const words: string[] = [];
-  const starts = new Set<number>();
   let table = false;
   for (const block of parseMarkdown(answer)) {
-    if (clipped) starts.add(words.length);
     if (block.type === "heading" && hiddenTargets === "web") {
       const text = codexShownText(block.content, hiddenTargets);
       if (text === null) return false;
@@ -160,14 +159,12 @@ export function completedAnswerMatches(answer: string, screen: string, hiddenTar
   }
   const shown = table ? screen.split("\n").filter((line) => !/^[ \t─━]+$/.test(line)).join("\n") : screen;
   if (!clipped) return completedRowsMatch(words.join(" "), shown);
-  // A soft wrap can split a word. Count non-space characters to locate the first visible
-  // block, then check every row including its punctuation and interior spaces.
-  let left = shown.replace(/\s/g, "").length;
-  for (let at = words.length - 1; at > 0 && left > 0; at--) {
-    left -= words[at]!.replace(/\s/g, "").length;
-    if (left === 0 && starts.has(at)) return completedRowsMatch(words.slice(at).join(" "), shown);
-  }
-  return false;
+  // The first visible row can be any row of the answer, and a soft wrap can split a word. Count non-space characters to
+  // find where that row begins, then check every row including its punctuation and interior spaces.
+  const whole = words.join(" ");
+  let at = whole.length;
+  for (let left = shown.replace(/\s/g, "").length; at > 0 && left > 0;) if (!/\s/.test(whole[--at]!)) left--;
+  return at > 0 && completedRowsMatch(whole.slice(at), shown);
 }
 
 // Codex wraps notices at the pane width, including in the middle of a word. Match only the complete notice.

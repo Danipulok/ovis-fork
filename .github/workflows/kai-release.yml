@@ -54,6 +54,9 @@ jobs:
         id: merge
         if: steps.next.outputs.found == 'true'
         run: |
+          # the tests hold counts to a base commit: against the old main, a count that upstream raised would fail the merge
+          echo "RATCHET_BASE=$(git rev-parse "refs/tags/$TAG^{commit}")" >> "$GITHUB_ENV"
+
           # a run that pushed the tag and then failed left only the release to make
           if git rev-parse --quiet --verify "refs/tags/$TAG-kai" > /dev/null; then
             git switch --detach "$TAG-kai"

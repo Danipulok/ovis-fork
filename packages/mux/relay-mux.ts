@@ -23,7 +23,7 @@ export const MAX_RELAY_HINTS = 4;
 export const KEY_PROOF_FEATURE = "key-proof-1";
 /**
  * Raise it only in a PR that makes the shell need a newer server API, with a changelog line. A
- * server below it gets the update screen (apps/web/src/lib/relay/skew.ts).
+ * server below it gets the update screen (apps/web/bridge/lib/relay/skew.ts).
  */
 export const MIN_SERVER_VERSION = "0.4.21";
 export const MAX_FRAME_BYTES = 16384;
@@ -120,20 +120,24 @@ export type LimitsV1 = Omit<typeof LIMITS_V1, "max_streams" | "max_ws_streams" |
   readonly max_sse_streams: number;
 };
 
+/** A PC drops one it does not know, but for 0.4.21, which ends the session over it. `if-match` and `x-ovis-screen` are the new client's (next/). */
 export const REQUEST_HEADERS = [
   "content-type", "accept", "range", "if-none-match", "if-modified-since",
   "content-length", "x-request-id", "x-herdr-machine", "x-herdr-update", "last-event-id",
+  "if-match", "x-ovis-screen",
 ] as const;
+/** A device ends the session over one it does not know: a later one goes only to those that take it (apps/host/relay/session.ts responseHeaders). */
 export const RESPONSE_HEADERS = [
   "content-type", "content-length", "content-range", "accept-ranges", "etag",
   "last-modified", "cache-control", "content-disposition", "retry-after", "x-request-id",
   "content-security-policy", "x-content-type-options", "cross-origin-resource-policy", "referrer-policy",
-  "x-server-time",
+  "x-server-time", "allow",
 ] as const;
-/** The only read-only routes a browser resource may load through a shell worker. */
+/** The only read-only routes a browser resource may load through a shell worker, beside the new client's two: a file, and a picture out of a conversation. */
 export const RELAY_RESOURCE_ROUTES = ["fs/file", "fs/favicon", "pane/conversation/image"] as const;
 /** Also stamped into the classic service worker, from this one allowlist. Never decode the query. */
-export const RELAY_RESOURCE_TARGET = `^/api/(?:machines/(?!(?:\\.|%2[eE]){1,2}/)(?:[A-Za-z0-9_!~*'().-]|%[0-9A-Fa-f]{2})+/)?(?:${RELAY_RESOURCE_ROUTES.join("|")})(?:\\?[^#\\r\\n]*)?$(?![\\s\\S])`;
+const PART = "(?!(?:\\.|%2[eE]){1,2}/)(?:[A-Za-z0-9_!~*'().-]|%[0-9A-Fa-f]{2})+/";
+export const RELAY_RESOURCE_TARGET = `^/(?:api/(?:machines/${PART})?(?:${RELAY_RESOURCE_ROUTES.join("|")})|(?:pc/${PART})?v1/(?:files|panes/${PART}chat/${PART}[0-9]+))(?:\\?[^#\\r\\n]*)?$(?![\\s\\S])`;
 
 export function isRelayResourceTarget(target: string): boolean {
   return new RegExp(RELAY_RESOURCE_TARGET).test(target);
@@ -142,13 +146,6 @@ export function isRelayResourceTarget(target: string): boolean {
 export function relayResourcePath(serverId: string, target: string): string {
   if (!/^[0-9a-f]{32}$/.test(serverId) || !isRelayResourceTarget(target)) throw new TypeError("Invalid relay resource target");
   return `/s/${serverId}/~${target}`;
-}
-
-/** A path inside precisely this registration; no URL normalization or query reserialization. */
-export function relayResourceTarget(scope: string, path: string): string | null {
-  if (!/^\/s\/[0-9a-f]{32}\/$/.test(scope) || !path.startsWith(`${scope}~`)) return null;
-  const target = path.slice(scope.length + 1);
-  return isRelayResourceTarget(target) ? target : null;
 }
 export type HeaderList = readonly (readonly [string, string])[];
 type Method = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS";
@@ -353,10 +350,6 @@ function carrierIn(text: string, subnets: readonly Subnet[]): boolean {
 /** Exactly `ws://<Tailscale IPv4>:<port>`: an address in 100.64.0.0/10, a port written out, nothing else. */
 export function isTailnetCarrier(text: string): boolean {
   return carrierIn(text, TAILNET_IPV4);
-}
-
-export function isTailnetAddress(address: string): boolean {
-  return isTailnetCarrier(`ws://${address}:1`);
 }
 
 /**

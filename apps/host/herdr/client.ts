@@ -13,6 +13,7 @@ import type {
 } from "../../../packages/protocol/protocol.ts";
 import type { AgentInfo, AgentManifestInfo, AgentStartParams, PaneInfo, PaneLayoutSnapshot, PaneProcessInfo, PaneScrollInfo, TabInfo, WorkspaceInfo } from "../../../packages/protocol/runtime-api.ts";
 import type { HerdrMethod, HerdrMethods, SingleHerdrMethod, UntypedHerdrMethod } from "./methods.ts";
+import { withoutLeftOut } from "./left-out.ts";
 import type { HerdrIdentity } from "../../../packages/protocol/machines.ts";
 import { capabilities, runtimeIdentity } from "../runtime/capabilities.ts";
 import type { WorktreeInfo } from "../../../packages/hc/worktree-info.ts";
@@ -160,6 +161,11 @@ export function snapshotProcessInfo(pane: PaneInfo): PaneProcessInfo | undefined
 }
 
 export async function sessionSnapshot(socketPath?: string, timeoutMs?: number): Promise<SessionSnapshot> {
+  return withoutLeftOut(await wholeSnapshot(socketPath, timeoutMs));
+}
+
+/** The same with what today's Ovis does not show, as Collie's workspace: for who has to know of everybody, as before a folder is deleted. */
+export async function wholeSnapshot(socketPath?: string, timeoutMs?: number): Promise<SessionSnapshot> {
   const result = await herdrRpc<{ snapshot: SessionSnapshot; process_infos?: Record<string, PaneProcessInfo> }>("session.snapshot", {}, socketPath, timeoutMs);
   const infos = result.process_infos;
   if (infos) {
@@ -330,7 +336,7 @@ export async function tabClose(tabId: string, socketPath?: string, guard?: () =>
 
 /**
  * `program`: what the pane's shell runs in place of the agent's command name, the herdr-core adapter's only
- * (the Command Code executable or a Codex launcher Ovis wrote); herdr itself takes none. `agentProgram`: the agent's own
+ * (a Codex launcher Ovis wrote); herdr itself takes none. `agentProgram`: the agent's own
  * file, run with its args, the adapter's only too (one only an alias of the user's shell names, agent-launch.ts).
  */
 export async function agentStart(
@@ -391,16 +397,11 @@ const WORKTREE_GIT_TIMEOUT_MS = 60_000;
 
 /**
  * `git worktree remove` of the workspace's checkout; herdr closes the workspace with it and keeps the branch.
- * A browser's confirmed checkout goes with worktree.remove (herdr-core refuses another, herdr ignores it); the
- * screen's, with its core and repository, asks worktree.remove_checked, which a herdr without it refuses
- * instead of deleting unchecked.
+ * The confirmed checkout goes with worktree.remove (herdr-core refuses another, herdr ignores it).
  */
-export async function worktreeRemove(workspaceId: string, force: boolean, socketPath?: string, expected?: { expected_checkout?: string; expected_git_id?: string } | (WorktreeExpectation & { expected_checkout: string; expected_git_id: string })): Promise<{ type: "worktree_removed"; workspace_id: string; path: string; forced: boolean }> {
-  const method = expected && "expected_core" in expected ? "worktree.remove_checked" : "worktree.remove";
-  return queueFocusIfNeeded(socketPath, (socket) => herdrRpc(method, { workspace_id: workspaceId, force, ...expected }, socket, WORKTREE_GIT_TIMEOUT_MS));
+export async function worktreeRemove(workspaceId: string, force: boolean, socketPath?: string, expected?: { expected_checkout?: string; expected_git_id?: string }): Promise<{ type: "worktree_removed"; workspace_id: string; path: string; forced: boolean }> {
+  return queueFocusIfNeeded(socketPath, (socket) => herdrRpc("worktree.remove", { workspace_id: workspaceId, force, ...expected }, socket, WORKTREE_GIT_TIMEOUT_MS));
 }
-
-interface WorktreeExpectation { readonly expected_core: string; readonly expected_repo: string }
 
 export interface WorktreeSourceInfo {
   repo_key: string;
@@ -421,18 +422,17 @@ export interface WorktreeOpenResult {
 }
 
 export async function worktreeCreate(
-  options: { workspaceId: string; branch: string; base?: string | undefined; label?: string | undefined; path?: string | undefined; expected?: WorktreeExpectation },
+  options: { workspaceId: string; branch: string; base?: string | undefined; label?: string | undefined; path?: string | undefined },
   socketPath?: string,
   guard?: () => boolean,
 ): Promise<WorktreeOpenResult> {
-  return herdrRpc(options.expected ? "worktree.create_checked" : "worktree.create", {
+  return herdrRpc("worktree.create", {
     workspace_id: options.workspaceId,
     branch: options.branch,
     ...(options.base === undefined ? {} : { base: options.base }),
     ...(options.label === undefined ? {} : { label: options.label }),
     ...(options.path === undefined ? {} : { path: options.path }),
     focus: false,
-    ...options.expected,
   }, socketPath, WORKTREE_GIT_TIMEOUT_MS, guard);
 }
 
@@ -562,7 +562,8 @@ export async function paneSelectionRead(paneId: string, anchor: PaneTextPoint, c
   return result.text;
 }
 
-export type ProcessInfo = PaneProcessInfo & { other_machine?: true };
+/** `far`: of a pane on another PC, what that PC names in front (core/far-program.ts); its pids are none of this PC's */
+export type ProcessInfo = PaneProcessInfo & { other_machine?: true; far?: PaneProcessInfo | null };
 
 /**
  * The pane's shell and foreground processes, or undefined when herdr names none. Always by
@@ -575,14 +576,20 @@ export async function paneProcessInfo(paneId: string, socketPath?: string): Prom
   return info;
 }
 
+/** What another PC's core names in front of a pane there, or null. Each ask goes to that PC. */
+export async function paneFarProcesses(paneId: string, socketPath?: string): Promise<PaneProcessInfo | null> {
+  const info: ProcessInfo | undefined = (await herdrRpc("pane.process_info", { pane_id: paneId, far: true }, socketPath)).process_info;
+  return info?.far ?? null;
+}
+
 const processInfoAsks = new WeakMap<ProcessInfo, number>();
 
 export function processInfoAskedAt(info: ProcessInfo): number | undefined {
   return processInfoAsks.get(info);
 }
 
-export async function agentGet(paneId: string, socketPath?: string): Promise<AgentInfo> {
-  return (await herdrRpc("agent.get", { target: paneId }, socketPath)).agent;
+export async function agentGet(paneId: string, socketPath?: string, timeoutMs?: number): Promise<AgentInfo> {
+  return (await herdrRpc("agent.get", { target: paneId }, socketPath, timeoutMs)).agent;
 }
 
 /**
@@ -604,9 +611,12 @@ export async function agentPrompt(target: string, text: string, socketPath?: str
   await herdrRpc("agent.prompt", { target, text }, socketPath, PROMPT_TIMEOUT_MS, guard, confirm, handOff);
 }
 
-/** Presses `keys` in the pane; `automatic` as paneSendText's. */
-export async function paneSendKeys(paneId: string, keys: string[], socketPath?: string, guard?: () => boolean, confirm?: () => Promise<boolean>, automatic?: boolean, handOff?: HandOff): Promise<void> {
-  await herdrRpc("pane.send_keys", automatic ? { pane_id: paneId, keys, automatic } : { pane_id: paneId, keys }, socketPath, undefined, guard, confirm, handOff);
+/**
+ * Presses `keys` in the pane; `automatic` as paneSendText's. `direct`, for herdr-core alone: right after `confirm` and
+ * `guard`, as the bytes the program reads, where hc holds a key by name until nobody has typed for ~3 s.
+ */
+export async function paneSendKeys(paneId: string, keys: string[], socketPath?: string, guard?: () => boolean, confirm?: () => Promise<boolean>, automatic?: boolean, handOff?: HandOff, direct?: boolean): Promise<void> {
+  await herdrRpc("pane.send_keys", automatic || direct ? { pane_id: paneId, keys, ...(automatic && { automatic }), ...(direct && { direct }) } : { pane_id: paneId, keys }, socketPath, undefined, guard, confirm, handOff);
 }
 
 export async function paneClose(paneId: string, socketPath?: string, guard?: () => boolean): Promise<void> {
@@ -883,3 +893,6 @@ export function subscribeEvents(
   if (rpcCounts) rpcCounts.set("events.subscribe", (rpcCounts.get("events.subscribe") ?? 0) + 1);
   return subscribeRuntime(socketPath, subscriptions, handlers, nextId);
 }
+
+/** What the status collector (herdr-host/collector.ts) asks of herdr. */
+export const collectorHerdr = { subscribe: subscribeEvents, snapshot: () => sessionSnapshot(), focusFromMove };

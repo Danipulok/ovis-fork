@@ -92,7 +92,7 @@ interface Records {
   /** Device-local open policy, not admission credentials. A decline binds the account, asking PC and listing. */
   declined_links: Readonly<Record<string, string>>;
   last_pc: string;
-  /** Verified sessions and the one retry spent on a sign-in that the peer has not read yet. */
+  /** Verified sessions; and of this sign-in the PCs that have read it, or were waited for as they had not: it is waited for once. */
   admitted_pcs: Readonly<Record<string, readonly string[]>>;
   unseen_retry: { readonly signIn: string; readonly pcs: readonly string[] };
   key: AccountKey;
@@ -128,6 +128,8 @@ interface Records {
    * No token or key; a new sign-in drops it.
    */
   removed_signin: LinkSignIn;
+  /** The sign-in that came to its end by itself, as one nobody used for long; until somebody signs in here again. */
+  ended_signin: LinkSignIn;
   /** what this phone put as the doorbell of its sign-in (account/doorbell.ts), which its sign-out takes away (service.ts) */
   doorbell: Doorbell;
 }

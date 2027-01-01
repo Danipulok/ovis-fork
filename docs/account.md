@@ -1,8 +1,8 @@
 # Linking devices with an account
 
 Sign in to your Ovis account (GitHub, Google or Apple) on a device, and that device opens every PC of
-the account. The account sign-in is the gate. **Settings → PCs & devices → Manage account → Devices** lists
-the account's devices. **Disconnect** removes a device's account key from all of them.
+the account. The account sign-in is the gate. **Settings → PCs & devices → Manage account** lists
+the **Devices of the account**. **Remove** takes a device's account key off all of them.
 
 This page is the contract between the PC (`apps/host/account/`), the apps and the account service. The
 shared code is [`packages/crypto/account-records.ts`](../packages/crypto/account-records.ts); tests use the in-memory
@@ -18,37 +18,46 @@ they are ([Ovis Mux v1](relay.md#ovis-mux-v1)).
   account service. The service lists a key as eligible when it hasn't been removed and that device's
   own sign-in is still live.
 - **A PC follows the account's list.** A PC in an account reads the service's snapshot of the account's
-  devices and lets in every eligible key, on every PC of the account, with nothing to approve. That
-  snapshot is the only gate. A new PC opens right away: there's no waiting day and nothing to press. A
-  device still finishing a pairing by code is let in once its link arrives.
+  devices and lets in every eligible key, on every PC of the account, with nothing to approve. One
+  thing stands above that snapshot: a key revoked on a PC itself stays out of that PC until it pairs there
+  again. Each sign-in has a key of its own, so a device that a PC removed comes back by signing in anew: the
+  app tries the new key whatever the PC said of an earlier one, and the PC decides. Without a new sign-in or a
+  new pairing it stays out, also where it was signed in as it was removed. A new PC opens right away: there's
+  no waiting day and nothing to press. A device still finishing a pairing by code is let in once its link arrives.
 - **A PC that hasn't read your sign-in yet.** A PC reads the account again when it refuses a key it
-  doesn't know, at most once every 4 seconds for all such keys together. The app waits and tries its
-  account key again, up to five times about a minute apart, and then says the PC hasn't added this
-  device yet. It never falls back to a join that needs the PC's QR code.
+  doesn't know, at most once every 4 seconds for all such keys together and once a minute for the same key. The
+  app waits and tries its account key again, up to five times: after five seconds first and then ever later, over
+  five and a half minutes in all, so that it outlasts the five minutes after which a PC reads the account by itself.
+  It does so once for each sign-in and PC, and not where that PC has let the sign-in in before; then it says that
+  the PC does not let this device in. A PC that cannot reach the account service itself is asked again in the same
+  way whenever somebody opens it. It never falls back to a join that needs the PC's QR code.
 - **An account device has a paired device's rights.** On a PC, a device that came in through the
   account can do exactly what a device paired by QR or code can do there, no more and no less.
-- **Disconnect is the one control.** Disconnecting a device in Manage account retires its key at the service. The
-  app uses existing PC connections to ask those PCs to read the account again. From My PCs or a PC
-  page — in a browser, a phone app, or the Electron desktop app — it also tries short-lived connections to other account
+- **Remove is the one control.** Removing a device in Manage account retires its key at the service. The
+  app uses existing PC connections to ask those PCs to read the account again. From **Your PCs** or a PC
+  page — in a browser or a phone app — it also tries short-lived connections to other account
   PCs it can open automatically, including PCs folded in the sidebar. Each PC closes the key's sessions
   (`auth_revoked`) when its own snapshot shows the removal. An online PC the app cannot reach
-  checks every five minutes; an offline PC checks when it comes back. Independent pairings stay.
+  checks every five minutes; an offline PC checks when it comes back. Where the account
+  cannot be read, the sessions stay as they are until a later read shows the removal. Independent pairings stay.
   A device may disconnect any other device of the account, older or newer.
-- **Local controls still work.** **Revoke** and **Revoke all** on a PC's own device list act on that PC
+- **Local controls still work.** **Remove** and **Revoke all** on a PC's own device list act on that PC
   only, as they always did. On a PC, a device of the account may revoke another device of the same
   account in any order.
-- **Every client opens other account PCs directly.** Browsers, phone apps, and the Electron desktop
-  app all use the same client-direct path (`OtherPcs` and `RelayTransport`,
-  [`apps/web/src/lib/account/browserPcs.ts`](../apps/web/src/lib/account/browserPcs.ts) and
-  [`apps/web/src/lib/relay/otherPcs.ts`](../apps/web/src/lib/relay/otherPcs.ts)) to open other PCs of
+- **Every client opens other account PCs directly.** Browsers and phone apps
+  all use the same client-direct path (`OtherPcs` and `RelayTransport`,
+  [`apps/web/bridge/lib/account/browserPcOpen.ts`](../apps/web/bridge/lib/account/browserPcOpen.ts) and
+  [`apps/web/bridge/lib/relay/otherPc.ts`](../apps/web/bridge/lib/relay/otherPc.ts)) to open other PCs of
   the account directly over the relay using the client's registered sign-in key, without proxying
   through the local host. That works even when this PC's own relay is off or not yet in the account.
 
 ## Your devices
 
-**Settings → PCs & devices → Manage account → Devices** shows every device registered to the account: its name, platform,
-when it signed in, and whether it's this device. **Disconnect** on a row removes that device from the
-account, and its sessions close on every PC of the account. A removed device can come back only by
+**Settings → PCs & devices → Manage account → Devices of the account** shows every device registered to the account: its name, platform,
+when it was last used, and whether it's this device. **Remove** on a row removes that device from the
+account, and each PC of the account closes its sessions once it has read the account again: within five
+minutes where the PC is on and reaches the account service ([how it works](#how-it-works)). Until then
+**Remove** on that PC itself shuts the device out at once, also while the account service cannot be reached. A removed device can come back only by
 signing in again.
 
 Signing out on a device ends its sign-in, so the service stops listing its key and the account's PCs
@@ -58,26 +67,18 @@ stop letting it in.
 
 <a id="adding-a-pc-of-your-account"></a>
 
-A PC joins the account with one press of **Add this PC to my account** on its own page, while that
-page is signed in to the account. The PC reads its relay identity (`GET /api/relay`), proves its
+A PC joins the account with one press of **Add this PC** (**Settings → PCs & devices → Account**) on its own page, while that
+page is signed in to the account and the PC's relay is on. The PC reads its relay identity (`GET /api/relay`), proves its
 relay key to the account service (`POST /api/account/pc-proof`), the service lists it, and once
 admitted (`POST /api/account/one-press`), the account's devices open it from then on. From a
 terminal, `ovis login` (or `ovis add`) does the same.
 
-In a browser, in a phone app, or in the Electron desktop app, expand another account PC in the
+In a browser or in a phone app, expand another account PC in the
 sidebar to open it directly over the relay with the client's registered sign-in key (`OtherPcs` /
 `RelayTransport`). The client checks the directory's `server_public_key` against the PC's
 `server_id`, connects directly to that PC over its relay (with global fallback to `relay.ovis.sh`),
-and that PC decides what this device may do. The page keeps at most three such sessions open at
-once; folding an unused PC releases its session after two minutes (`FOLD_CLOSE_MS`); hiding the
-page closes them; and signing out drops the client's trees. A PC that the host already reaches over
-SSH or by HTTPS Address keeps its host route ([remote-pcs.md](remote-pcs.md)).
-
-### Adding a PC over SSH
-
-A PC that's already in the account can add another over SSH (**PCs & devices → Add a connection →
-SSH**). The new PC is set up over SSH, then takes its admission into this PC's account
-(`POST /api/account/ssh-add`). The account comes from this PC's own binding, never from the request.
+and that PC decides what this device may do. Signing out closes the sidebar connections.
+See [Remote PCs](guide.md#remote-pcs) for what happens on switching apps or browser tabs.
 
 ## Pairing without an account
 
@@ -101,10 +102,10 @@ Local pairing is separate and unchanged: scan the PC's QR code or paste its `#of
   Nothing freezes it in the meantime.
 - **The account service decides who is in the account.** A PC lets in what the service lists. Whoever
   can sign in to the account (a phished GitHub device code, a stolen Google session) can add a device.
-- **A PC that was off** admits the devices of its last snapshot when it starts, before it reads a fresh
-  one. A device removed meanwhile can get in until that read, usually a few seconds.
-- **A coding agent on the desktop app's machine** can use the window's sign-in, just as a browser on
-  that machine signed in to app.ovis.sh could.
+- **A PC that was off or asleep** admits the devices of its last snapshot before it reads a fresh one. A
+  device removed meanwhile can get in until that read, usually a few seconds: the PC reads when it
+  starts and when its relay connection is back after a loss, and a read the account service did not
+  answer is made again after about 2 seconds, then 4, 8 and so on, up to the five-minute check.
 
 ## Compatibility with older apps and PCs
 
@@ -127,9 +128,8 @@ relay too. Mutations need the app's mutation guard. Routes marked "own window" a
 
 | route | what it does |
 |---|---|
-| `GET /api/account/status` | `{ "account", "members", … }`: the account this PC is in (`null` for none), and `mailbox` (`last_pull_at`, `error`). `?fresh=1` pulls the mailbox first. Disconnect adds `reason=disconnect`: nearby hints share a later read and may wait up to four seconds for its slot. Enrollment does not wait for that slot. A PC passes this read on to a remote SSH or address PC it holds at `GET /api/machines/<id>/account/status`, never for a device that only watches, and with `fresh=1` only beside `reason=disconnect` (it drops `fresh` otherwise). `waiting_for_add` is true while this PC's own window or CLI waits for an Add |
+| `GET /api/account/status` | `{ "account", "members", … }`: the account this PC is in (`null` for none), and `mailbox` (`last_pull_at`, `error`). `?fresh=1` pulls the mailbox first. Disconnect adds `reason=disconnect`: nearby hints share a later read and may wait up to four seconds for its slot. Enrollment does not wait for that slot. A PC passes this read on to an address PC it holds at `GET /api/machines/<id>/account/status`, never for a device that only watches, and with `fresh=1` only beside `reason=disconnect` (it drops `fresh` otherwise). `waiting_for_add` is true while this PC's own window or CLI waits for an Add |
 | `POST /api/account/one-press` | own window. `{ "account" }`: takes the account service's admission of this PC into `account` (one press, `ovis login` / `ovis add`) |
-| `POST /api/account/ssh-add` | own window. `{ "job_id", "server_id" }`: has the PC reached over SSH take its admission into this PC's account |
 | `POST /api/account/pc-proof` | own window. `{}` → `{ "server_id", "challenge_id", "proof" }`: a fresh proof sent with `PUT /v1/pcs/{server_id}`; it lapses after a minute |
 | `POST /api/account/relay-account` | `{ "account", "provider"? }`: the account this PC asks its relay pass under before it has members. Grants nothing by itself |
 | `GET` / `POST /api/account/move` | own window: moves this PC to the account the window is signed in to (`stage`: `prepare`, `cancel`, or none to finish) |
@@ -178,7 +178,8 @@ its verified email. `GET /v1/session` answers `{ "account", "own_sign_in", "sign
 | `GET /v1/pcs` | | `{ "pcs": [{ "server_id", "label", "public_key", "relay", "added_at", "last_seen_at" }] }` |
 | `PUT /v1/pcs/{server_id}` | `{ "label", "public_key", "relay", "challenge_id"?, "proof"? }` | `{ "pc" }`: lists or renames a PC in the directory |
 | `DELETE /v1/pcs/{server_id}` | | removes the PC from the account's directory |
-| `POST /v1/admissions` | `{ "server_id", "label", "key" }` | `{ "id" }`: admits a PC into the account (one press) |
+| `POST /v1/pcs/{server_id}/admit` | `{ "key_proof"? }` | `{ "account", "admitted_at" }`: admits a PC into the account (one press) |
+| `POST /v1/admissions` | `{ "server_id", "label", "key", "os"?, "quiet"? }` | `{ "id" }`: says a signed-in device waits at that PC with its account key |
 
 ### The PC, by server proof
 
@@ -197,11 +198,9 @@ service no longer rings when a device signs in.
 
 ## What a device remembers of its PCs
 
-The app keeps, per account, a record of the PCs it has opened: by PC relay key, with `since`, `last`
-and `how` (`paired`, `added`, `ssh`, `window` or `none`). It lives in the browser's storage under
-`ovis:seen-pcs:<account>` (the newest 256 PCs) and survives sign-out. The code is
-[`apps/web/src/lib/account/seenPcs.ts`](../apps/web/src/lib/account/seenPcs.ts). This history is for display: deleting it
-does not make an account key new to a PC.
+Up to 0.5.19 the app kept, per account, a record of the PCs it had opened, in the browser's storage under
+`ovis:seen-pcs:<account>`. Newer ones neither read nor write it, and leave it where it is. It was for display: deleting
+it does not make an account key new to a PC.
 
 ### What decides how a PC opens
 
@@ -220,7 +219,6 @@ A tab can forget that it already launched if its navigation storage is cleared. 
 | `ovis-launch-join` | An automatic join request is conveyed only by the one-use offer handoff. The bare join entry keeps a restriction: reloading it is not a press to open by account key. An old entry's restriction is imported, not its consent. |
 | `ovis-confirmed-pc`, `ovis-pairing-return` | A short-lived, one-use account-store handoff (`pairing_handoffs`) binds the confirmation and return target to the **exact offer digest** and the sign-in that confirmed it. Only a reference crosses in history state, not in a shareable URL. Old positive marks do not authorize pairing. |
 | `ovis-device-only-pc`, `ovis-confirmed-sign-in` | An interrupted pairing resumes under its confirmed identity only. When the PC admits a pairing, the same transaction saves its confirmation on that pairing row: a consent ID bound to the exact offer digest and the named account/sign-in, or device-only, never tokens. Every new pairing replaces that confirmation. A missing or changed identity falls back to the device key. An older build's unfinished choice resumes device-only. |
-| `ovis:seen-pcs:*`, `ovis-unseen-retry:*` | A successful authenticated session records the peer key under its account. A refusal checks that fact across sign-outs. At startup, and again for the refusing account before classifying a bare refusal, the shell merges older session history. A session recorded later by an old tab can suppress retry and rejoin; it grants no access. Spending the one delayed retry is an account-store transaction for the sign-in and PC, shared across tabs. |
 | `ovis-account-pcs`, `ovis-removed-pcs` | Display only: remembered names, removal badges and dismissed offline placeholders. A dismissal does not hide a current account row or delete a pairing. |
 | `ovis-account-pc-retry:*`, `ovis-pc-check-at`, `ovis-pc-check-cursor`, `ovis-pc-check-returned` | Throttle and rotate background checks. A launch checks its candidates; a timestamp, cursor or check result is not an admission. |
 | `ovis-pc-found:*`, `ovis-pc-open-failed:*` | Display only: what a check or an open on another page or tab of this browser last found of each PC, said by a list that loads within the check minute, for 15 minutes: a check's finding on the same key and relay only, what an open session found on any. Whether a tree opens by itself reads the page's own checks and opens, never these; a launch, and a PC page moving by itself after its own PC went away, read a kept failed open only to skip that PC; Check again on such a row opens the PC on this page. They go with the account's PCs at sign-out. |

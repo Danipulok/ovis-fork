@@ -1,7 +1,7 @@
 import { closeSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, isAbsolute, join } from "node:path";
-import { loginEnvProbe, loginShell } from "../platform/login-shell.ts";
+import { loginEnvProbe, loginPathProbe, loginShell } from "../platform/login-shell.ts";
 import type { HcConnection } from "../../../packages/hc/connection.ts";
 import { SERVER_ENV } from "./hc-connect.ts";
 import { codexShellHook, codexShellHost, codexShellInit } from "./codex-shell-hook.ts";
@@ -47,12 +47,23 @@ export async function loginTerminalEnv(options: TerminalEnvOptions = {}): Promis
 
 type TerminalEnvOptions = { env?: SourceEnv; shell?: string | null; timeoutMs?: number };
 
+const sessionEnv = (source: SourceEnv): Env => Object.fromEntries(Object.entries(source).filter((entry): entry is [string, string] => entry[1] !== undefined && SESSION_ENV.test(entry[0])));
+
+/** Shells such as zsh add folders to PATH only in an interactive terminal. Use the same filtered environment as a login. */
+export async function interactiveTerminalPath(source: SourceEnv): Promise<string | null> {
+  const shell = loginShell(source);
+  if (!shell) return null;
+  const env = { ...sessionEnv(source), ...COLOUR, OVIS_PATH_PROBE: "1" };
+  const probe = loginPathProbe({ shell, env, cwd: homeFolder(source["HOME"]), interactive: true, timeoutMs: 5_000 });
+  return (await probe(new AbortController().signal)).path;
+}
+
 async function readTerminalEnv(options: TerminalEnvOptions): Promise<{ env: Env; answered: boolean }> {
   const source = options.env ?? process.env;
   const shell = options.shell === undefined ? loginShell(source) : options.shell;
   if (process.platform === "win32") return { env: {}, answered: true };
   if (shell === null) return { env: { ...COLOUR }, answered: true };
-  const base = Object.fromEntries(Object.entries(source).filter((entry): entry is [string, string] => entry[1] !== undefined && SESSION_ENV.test(entry[0])));
+  const base = sessionEnv(source);
   // in the home folder, never this server's: a folder's .env or bunfig.toml is not the user's login
   const login = await loginEnvProbe({ shell, env: { ...base, ...COLOUR }, cwd: homeFolder(base["HOME"]), timeoutMs: options.timeoutMs ?? 3000 })(new AbortController().signal);
   if (login.value === null) {
@@ -76,7 +87,7 @@ function homeFolder(home: string | undefined): string {
 /**
  * The `ovis` command that reaches this server, for a person or an agent in one of its terminals (`ovis status`), without it being added to the user's own PATH or profile (applied to forCore's merge). OVIS_CLI names it in
  * full: a shell profile that sets PATH afresh drops a folder given on it (seen on macOS and Linux), and `"$OVIS_CLI"`
- * reaches it then. The desktop app's own (OVIS_TERMINAL_COMMAND_DIR, apps/desktop/src/terminalCommand.ts) goes
+ * reaches it then. One a server is given (OVIS_TERMINAL_COMMAND_DIR, scripts/native-matrix-host.ts) goes
  * first on the PATH: another `ovis` there (install.sh's) runs another server, which knows none of these terminals.
  * install.sh's (~/.local/bin/ovis, its mark on its second line; any server on a PC with one names it, as `ovis` on the
  * PATH did) goes last, where the PATH lacks its folder, so the user's other programs there do not then come before the
@@ -102,8 +113,8 @@ const TERMINAL_COMMAND_CACHE_MAX = 16;
 const terminalCommandCache = new Map<string, { stamp: string; value: TerminalCommandEntry }>();
 
 function terminalCommand(base: SourceEnv): TerminalCommandEntry {
-  const app = base["OVIS_TERMINAL_COMMAND_DIR"];
-  if (app && isAbsolute(app)) return { folder: app, name: process.platform === "win32" ? "ovis.cmd" : "ovis", first: true };
+  const given = base["OVIS_TERMINAL_COMMAND_DIR"];
+  if (given && isAbsolute(given)) return { folder: given, name: process.platform === "win32" ? "ovis.cmd" : "ovis", first: true };
   const home = base["HOME"];
   if (!home || process.platform === "win32") return null;
   const folder = join(home, ".local", "bin");

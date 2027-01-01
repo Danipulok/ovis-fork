@@ -4,13 +4,12 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { accountServiceUrl } from "../account/mailbox.ts";
-import { pagePolicy } from "../../../packages/protocol/web-policy.ts";
-import { accountServiceOrigin, accountShell, appName, CONTENT_SECURITY_POLICY, contentSecurityPolicy, manifestBody, parseFrameAncestors, renameManifest, renameShell, requestOrigin, serveStatic, shellContentSecurityPolicy, staticSite } from "./static.ts";
+import { accountServiceOrigin, accountShell, appName, CONTENT_SECURITY_POLICY, contentSecurityPolicy, manifestBody, parseFrameAncestors, renameManifest, renameShell, requestOrigin, shellContentSecurityPolicy, staticSite } from "./static.ts";
 
 // The sources Vite builds from: apps/web/public/ is copied into dist/ as it is, and the meta survives the build.
 const root = join(import.meta.dir, "../../..");
 const manifest = readFileSync(join(root, "apps", "web", "public", "manifest.webmanifest"), "utf8");
-const shell = readFileSync(join(root, "apps", "web", "index.html"), "utf8");
+const shell = readFileSync(join(root, "apps/web/client/index.html"), "utf8");
 
 describe("OVIS_APP_NAME", () => {
   const previous = process.env["OVIS_APP_NAME"];
@@ -174,18 +173,6 @@ describe("the PC's own pages and the account service", () => {
   });
 });
 
-describe("a PC's render host for the desktop app's window", () => {
-  const id = "0123456789abcdef0123456789abcdef";
-  it("answers /s/<id>/~render with the render host under the page's own sandboxed policy, and nothing else", async () => {
-    const host = await serveStatic(`/s/${id}/~render`);
-    expect(host.headers.get("content-security-policy")).toBe(pagePolicy(null));
-    expect(await host.text()).toContain("ovis-render");
-    for (const path of [`/s/${id}/`, `/s/${id}/~render/x`, "/s/not-a-pc/~render", "/~render"]) {
-      expect((await serveStatic(path)).headers.get("content-security-policy")).not.toBe(pagePolicy(null));
-    }
-  });
-});
-
 describe("OVIS_FRAME_ANCESTORS", () => {
   const frameAncestors = (origin?: string, options?: { allowFrameAncestors?: boolean }) =>
     contentSecurityPolicy(origin, options).split("; ").find((directive) => directive.startsWith("frame-ancestors "));
@@ -245,11 +232,8 @@ describe("OVIS_FRAME_ANCESTORS", () => {
     } finally { warn.mockRestore(); }
   });
 
-  it("keeps /callback and the render host out of OVIS_FRAME_ANCESTORS", async () => {
+  it("keeps /callback out of OVIS_FRAME_ANCESTORS", () => {
     process.env["OVIS_FRAME_ANCESTORS"] = "https://dashboard.example.ts.net";
-    const id = "0123456789abcdef0123456789abcdef";
-    const render = await serveStatic(`/s/${id}/~render`);
-    expect(render.headers.get("content-security-policy")).toBe(pagePolicy(null));
     expect(frameAncestors(undefined, { allowFrameAncestors: false })).toBe("frame-ancestors 'none'");
   });
 });
@@ -285,4 +269,42 @@ it("serves static assets with expected Content-Type headers", () => withTempDir(
   expect((await site("/icon.svg")).headers.get("content-type")).toBe("image/svg+xml");
   expect((await site("/assets/mod.wasm")).headers.get("content-type")).toBe("application/wasm");
   expect((await site("/raw")).headers.get("content-type")).toBe("application/octet-stream");
+}));
+
+it("serves the client's page for every address of a screen, also of those from before, and no page for a file that is gone", () => withTempDir("next-client-", async (dir) => {
+  mkdirSync(join(dir, "next", "assets"), { recursive: true });
+  for (const at of [dir, join(dir, "next")]) writeFileSync(join(at, "index.html"), "new");
+  const site = staticSite(dir);
+  const text = async (path: string) => (await site(path)).text();
+  writeFileSync(join(dir, "next", "assets", "a.js"), "code");
+  expect(await Promise.all(["/next", "/next/", "/next/pane/p", "/next/assets/a.js", "/nextcloud", "/"].map(text))).toEqual(["new", "new", "new", "code", "new", "new"]);
+  expect([(await site("/next/pane/p")).headers.get("cache-control"), (await site("/next/assets/b.js")).status]).toEqual(["no-cache", 404]);
+  const before = process.env["OVIS_APP_NAME"];
+  try {
+    process.env["OVIS_APP_NAME"] = "laptop";
+    writeFileSync(join(dir, "index.html"), '<meta name="apple-mobile-web-app-title" content="Ovis" />');
+    expect(await text("/next/")).toBe('<meta name="apple-mobile-web-app-title" content="laptop" />');
+  } finally { if (before === undefined) delete process.env["OVIS_APP_NAME"]; else process.env["OVIS_APP_NAME"] = before; }
+}));
+
+it("tells every page where the account service is", () => withTempDir("new-account-", async (dir) => {
+  const site = staticSite(dir);
+  writeFileSync(join(dir, "index.html"), "<head><title>Ovis</title></head>");
+  for (const path of ["/", "/settings/devices", "/callback"]) expect(await (await site(path)).text()).toContain('<meta name="ovis-pc-account-service"');
+}));
+
+it("gives a worker of 0.5.19 a page it does not keep in the place of its own", () => withTempDir("not-kept-", async (dir) => {
+  const site = staticSite(dir);
+  writeFileSync(join(dir, "index.html"), "<head></head><body>new</body>");
+  // it looks for the files of a page this way, and keeps none of which one is not to be had (v0.5.19:apps/web/public/sw.js shellFiles, keepShell)
+  const [named] = [...(await (await site("/pane/p")).text()).matchAll(/<(?:script|link)\b[^>]*?\s(?:src|href)="(\/assets\/[^"?#]+\.(?:js|css))"/g)].map(([, file]) => file);
+  expect((await site(named!)).status).toBe(404);
+}));
+
+it("says of its page that it is of these screens, before the first script, and keeps the return of a sign-in from every cache and frame", () => withTempDir("page-", async (dir) => {
+  const site = staticSite(dir);
+  writeFileSync(join(dir, "index.html"), "<head><title>Ovis</title><script src=first.js></script></head>");
+  for (const path of ["/", "/index.html", "/pane/p", "/next/pane/p", "/callback"]) expect(await (await site(path)).text()).toMatch(/<\/title>\s*<meta name="ovis-new-first"[^>]*><script/);
+  const { headers } = await site("/callback", null, "http://pc");
+  expect([headers.get("cache-control"), headers.get("content-security-policy")]).toEqual(["no-store", expect.stringContaining("frame-ancestors 'none'")]);
 }));

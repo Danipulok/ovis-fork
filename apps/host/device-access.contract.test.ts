@@ -893,7 +893,7 @@ it("watch credentials cannot mutate HTTP state, read credential files, or elevat
   }, websocket: { open(ws) { ws.data.relay.bind(ws); }, message(ws, raw) { ws.data.relay.message(raw); }, close(ws) { ws.data.relay.close(); } } });
   try {
     expect((await fetch(`${base}/api/session`, { headers })).status).toBe(200);
-    for (const path of ["pane/input", "workspace/create", "tab/create", "tab/rename", "tab/close", "machines/setup", "updates/install", "herdr/update", "portal/start", "portal/stop", "portal/invite"]) {
+    for (const path of ["pane/input", "workspace/create", "tab/create", "tab/rename", "tab/close", "machines/address", "updates/install", "herdr/update"]) {
       expect((await fetch(`${base}/api/${path}`, { method: "POST", headers, body: "{}" })).status).toBe(403);
     }
     // the shared settings: a watching device reads them, and cannot change them for every browser
@@ -1033,6 +1033,33 @@ it("revoking a paired device removes its persistent push subscription", async ()
     expect((await fetch(`${base}/api/session`, { headers: { cookie } })).status).toBe(401);
     expect(JSON.parse(readFileSync(join(root, "push-subscriptions.json"), "utf8"))).toEqual([]);
     expect((await fetch(`${base}/api/push/test`, { method: "POST", headers: admin, body: JSON.stringify({ endpoint: fake.subscription.endpoint }) })).status).toBe(404);
+  } finally { await fake.stop(); await server.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("lets a watching device replace its own push subscription and nobody else's", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ovis-device-replace-"));
+  const devices = new DeviceStore(root);
+  const pair = (label: string, role: "drive" | "watch") => {
+    const paired = devices.pair(devices.startPairing().code, label, role)!;
+    devices.match(paired.token);
+    return { id: paired.device.id, headers: { ...guard, cookie: `${DEVICE_COOKIE}=${paired.token}` } };
+  };
+  const [phone, watch] = [pair("Phone", "drive"), pair("Watch", "watch")];
+  const server = createServer({ port: 0, stateDir: root, token: "test-push-replace", tailscaleOwner: null, machines: false, pushLoopbackHttp: true });
+  const fake = await startFakePushService();
+  try {
+    const at = (name: string) => ({ ...fake.subscription, endpoint: `${fake.subscription.endpoint}-${name}` });
+    const subscribe = async (headers: Record<string, string>, body: unknown) =>
+      (await fetch(`http://127.0.0.1:${server.port}/api/push/subscribe`, { method: "POST", headers, body: JSON.stringify(body) })).status;
+    const stored = () => (JSON.parse(readFileSync(join(root, "push-subscriptions.json"), "utf8")) as { endpoint: string; device_id: string; alerts?: unknown }[])
+      .map(({ endpoint, device_id, alerts }) => ({ endpoint, device_id, alerts }));
+    const chosen = { input: false, done: "off", language: "ko" };
+    const phones = { endpoint: at("phone").endpoint, device_id: phone.id, alerts: chosen };
+    expect(await subscribe(phone.headers, { subscription: at("phone"), alerts: chosen })).toBe(204);
+    expect(await subscribe(watch.headers, { subscription: at("watch-1"), replaces: at("phone").endpoint })).toBe(204);
+    expect(stored()).toEqual([phones, { endpoint: at("watch-1").endpoint, device_id: watch.id, alerts: undefined }]);
+    expect(await subscribe(watch.headers, { subscription: at("watch-2"), replaces: at("watch-1").endpoint })).toBe(204);
+    expect(stored()).toEqual([phones, { endpoint: at("watch-2").endpoint, device_id: watch.id, alerts: undefined }]);
   } finally { await fake.stop(); await server.stop(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1396,3 +1423,21 @@ it("a pairing code the open LAN started does not pair once the first device clos
   expect([redeemed.ok, redeemed.headers.get("set-cookie")]).toEqual([false, null]);
   expect(store.list(null).map((device) => device.label)).toEqual(["Phone"]);
 }));
+
+it("knows a device by its own cookie beside one that another page of this host planted, and by the older one where two are devices'", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-two-cookies-")), store = new DeviceStore(root);
+  const paired = (["watch", "drive"] as const).map((role) => { const one = store.pair(store.startPairing().code, role, role)!; store.match(one.token); return one; });
+  const server = createServer({ port: 0, stateDir: root, token: "test-two-cookies", tailscaleOwner: null, machines: false });
+  try {
+    const [watch, drive] = paired.map(({ token }) => token);
+    const role = async (...values: (string | undefined)[]): Promise<unknown> => {
+      const response = await fetch(`http://127.0.0.1:${server.port}/api/health`, { headers: { "x-forwarded-for": "203.0.113.5", cookie: values.map((value) => `${DEVICE_COOKIE}=${value}`).join("; ") } });
+      return ((await response.json()) as { auth: { role?: string } }).auth.role;
+    };
+    expect([await role(watch, "planted"), await role("planted", watch), await role(drive, "planted", "more")]).toEqual(["watch", "watch", "drive"]);
+    expect([await role(watch, drive), await role(drive, watch)]).toEqual(["watch", "drive"]);
+    expect(await role("planted", "more")).toBeUndefined();
+    expect((await fetch(`http://127.0.0.1:${server.port}/api/devices/${paired[1]!.device.id}`, { method: "DELETE", headers: { "x-herdr-machine": "1", authorization: "Bearer test-two-cookies" } })).status).toBe(204);
+    expect(await role(drive, "planted")).toBeUndefined();
+  } finally { await server.stop(); rmSync(root, { recursive: true, force: true }); }
+});

@@ -1,6 +1,7 @@
 import { importPublicKey, importSecretKey, openDaemonCarrier, retireCarrier, retiredClose } from "../../../packages/mux/relay-e2ee.ts";
 import type { SecureChannel, Transport } from "../../../packages/mux/relay-e2ee.ts";
 import type { MuxClock } from "../../../packages/mux/relay-mux-engine.ts";
+import type { Talk } from "../services/browser/own-bridge.ts";
 import type { RequestServices } from "../routes/dispatch.ts";
 import type { RelayIdentity } from "./identity.ts";
 import { RelaySession } from "./session.ts";
@@ -8,8 +9,8 @@ import { relayClock } from "./clock.ts";
 import { appBuild } from "../services/updates/app-revision.ts";
 import { MIN_SUPPORTED_CLIENT_VERSION } from "./client-floor.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { answerServerChallenge, PERMANENT_SERVER_PROOF_REFUSALS, SERVER_PROOF_CLOSE } from "../../../packages/crypto/relay-server-proof.ts";
-import { RELAY_CONTROL_REPLACED, RELAY_PASS_CLOSE, RELAY_PASS_HEADER, parseRelayPass, relayPassAdmitsNewSessions } from "../../../packages/protocol/relay-pass.ts";
+import { answerServerChallenge } from "../../../packages/crypto/relay-server-proof.ts";
+import { RELAY_CONTROL_REPLACED, RELAY_IDENTITY_SHARED, RELAY_PASS_CLOSE, RELAY_PASS_HEADER, parseRelayPass, relayPassAdmitsNewSessions, PERMANENT_SERVER_PROOF_REFUSALS, SERVER_PROOF_CLOSE } from "../../../packages/protocol/relay-pass.ts";
 import { SignedInSessions } from "./admissions.ts";
 import type { ResumeTable } from "./resume.ts";
 import type { RelayErrorCode, RelayTraffic } from "../../../packages/protocol/protocol.ts";
@@ -47,12 +48,12 @@ export interface RelayLinkOptions {
   readonly port: number;
   /** Opens a socket; `headers` carries the relay pass on Ovis's relays. */
   readonly connect?: ((url: string, headers?: Record<string, string>) => WebSocket) | undefined;
-  /** This PC's relay pass for this relay, or null: sent with every PC socket (shared/relay-pass.ts). */
+  /** This PC's relay pass for this relay, or null: sent with every PC socket (packages/protocol/relay-pass.ts). */
   readonly pass?: () => string | null;
   /**
    * The pass this relay may still hold the PC to, read only for what it says of new client sessions: `pass`, and once
    * the PC stopped sending that (shortly before it runs out) the same one until the relay stops honoring it
-   * (server/relay/pass.ts honored). Whoever gives it times it; `pass` when not given.
+   * (apps/host/relay/pass.ts honored). Whoever gives it times it; `pass` when not given.
    */
   readonly honoredPass?: () => string | null;
   readonly onPassNotice?: (notice: RelayPassNotice | null) => void;
@@ -100,6 +101,11 @@ interface DataConnection {
   readonly socket: WebSocket;
   cancelTimeout: () => void;
   session?: RelaySession;
+  /** What becomes of the client's first word: a session of a device, or else a Chrome of the person's own. */
+  begins?: (first: string | ArrayBuffer) => void;
+  /** A Chrome of the person's own (services/browser/own-bridge.ts). Once it is let in it holds a place of this link as a device does, and none of those that the PC has for devices (admissions.ts). */
+  chrome?: Talk | undefined;
+  stays?: true;
   cancelKeepalive?: () => void;
   /** Set once the client signed in or paired; until then the connection holds no session place. */
   deviceId?: string | undefined;
@@ -129,6 +135,7 @@ export class RelayLink {
   private readonly data = new Map<string, DataConnection>();
   private stopped = false;
   private attempts = 0;
+  private wasOnline = false;
   /** Consecutive short-lived takeovers on this relay only. Ordinary network losses break the streak. */
   private replacements = 0;
   private readonly signedIn: SignedInSessions;
@@ -326,6 +333,8 @@ export class RelayLink {
       }
       if (value.type === "sync" && "connection_ids" in value && Array.isArray(value.connection_ids)
         && value.connection_ids.length <= 8 && value.connection_ids.every((id) => typeof id === "string" && /^[0-9a-f]{32}$/.test(id))) {
+        if (syncedAt === undefined && this.wasOnline) this.options.services.accountMailbox.linkBack();
+        this.wasOnline = true;
         syncedAt ??= this.clock.now();
         this.attempts = 0;
         this.options.onState("online", null);
@@ -387,8 +396,9 @@ export class RelayLink {
 
   private retry(replaced = false): void {
     if (this.stopped) return;
-    this.options.onState("error", "Relay connection lost; reconnecting.", "relay_unreachable");
-    if (this.stopped) return; // the service can promote its fallback in onState
+    // one takeover is what a restart of this PC's own Ovis looks like; a second in a row is another holder of its identity
+    this.options.onState("error", replaced && this.replacements > 0 ? RELAY_IDENTITY_SHARED : "Relay connection lost; reconnecting.", "relay_unreachable");
+    if (this.stopped) return; // whoever hears it may stop this link
     this.replacements = replaced ? Math.min(this.replacements + 1, 30) : 0;
     const step = this.replacements || Math.min(++this.attempts, 30);
     const delay = Math.round(step * 1000 * (0.8 + (this.options.random ?? Math.random)() * 0.4));
@@ -400,7 +410,7 @@ export class RelayLink {
     if (this.stopped || this.data.has(id)) return false;
     // a client still signing in holds no session place and is closed at its deadline (serveData)
     if (this.data.size >= MAX_SESSIONS + MAX_PENDING) return false;
-    return [...this.data.values()].filter((entry) => entry.deviceId).length < MAX_SESSIONS;
+    return [...this.data.values()].filter((entry) => entry.deviceId || entry.stays).length < MAX_SESSIONS;
   }
 
   private openData(id: string): void {
@@ -494,7 +504,7 @@ export class RelayLink {
     // of clients that never sign in would turn everyone away. Keep a place free: the oldest client not
     // signed in gives way to a new one. A signed-in session is never evicted.
     if (this.data.size >= MAX_SESSIONS) {
-      const oldest = [...this.data].find(([other, candidate]) => other !== id && !candidate.deviceId);
+      const oldest = [...this.data].find(([other, candidate]) => other !== id && !candidate.deviceId && !candidate.stays);
       if (oldest) {
         this.data.delete(oldest[0]);
         oldest[1].retire();
@@ -518,6 +528,9 @@ export class RelayLink {
     socket.onclose = socketHandler((event: CloseEvent) => {
       entry.cancelTimeout();
       entry.cancelKeepalive?.();
+      entry.chrome?.ends();
+      // it has gone without a word: nobody has taken its key over
+      if (!entry.session) resumeKey?.fill(0);
       // a session held for a resume keeps its place: it is released when the session ends (onClose below)
       transport.onclose?.(event.code, event.reason);
       if (this.data.get(id) === entry) this.data.delete(id);
@@ -540,7 +553,12 @@ export class RelayLink {
       },
       ...(this.options.suites ? { suites: this.options.suites } : {}),
       events: {
-        onmessage: (data) => { if (!this.stopped) entry.session?.receive(data); },
+        onmessage: (data) => {
+          if (this.stopped) return;
+          if (entry.chrome) entry.chrome.hears(data);
+          else if (entry.session) entry.session.receive(data);
+          else entry.begins?.(data);
+        },
         onerror: (error) => secure?.close(...retiredClose(error, 1011, "Relay data connection failed")),
       },
       ...table ? {
@@ -565,7 +583,7 @@ export class RelayLink {
       if (channel === null) return;
       if (this.stopped || this.data.get(id) !== entry || !channel.isOpen()) { resumeKey?.fill(0); channel.close(); return; }
       secure = channel;
-      entry.session = new RelaySession({
+      const sits = (): RelaySession => new RelaySession({
         channel, services: this.options.services, port: this.options.port, serverId: this.options.identity.server_id,
         ...table && resumeKey ? { resumeTable: table, resumeKey } : {},
         onClose: () => entry.release?.(),
@@ -578,13 +596,28 @@ export class RelayLink {
         ...(this.options.relayHints ? { relayHints: this.options.relayHints } : {}),
         websocket: this.options.services.core.socketHandlers,
       });
-      entry.session.carriedBy(this.owned);
+      entry.begins = (first) => {
+        // a device speaks in frames alone
+        if (typeof first === "string") {
+          entry.chrome = this.options.services.chromes?.talks(channel, () => {
+            entry.cancelTimeout();
+            entry.stays = true;
+          });
+          if (entry.chrome) {
+            resumeKey?.fill(0);
+            return entry.chrome.hears(first);
+          }
+        }
+        entry.session = sits();
+        entry.session.carriedBy(this.owned);
+        entry.session.receive(first);
+      };
     }).catch(() => retire());
   }
 
   /**
    * Whether this relay refuses new client sessions to this PC now: it enforces passes (relayEnforcesPasses), and the
-   * pass it may hold this PC to is a v2 pass that says `new` 0 (shared/relay-pass.ts). That pass is the latest this PC
+   * pass it may hold this PC to is a v2 pass that says `new` 0 (packages/protocol/relay-pass.ts). That pass is the latest this PC
    * was given, whether or not it reached the relay yet (a renewal waits its turn, a control socket reconnects): the
    * relay refuses only whom this PC names, so what the PC holds decides, and a relay still holding an older pass
    * refuses nobody by itself. How long the pass counts is its keeper's to say (`honoredPass`), not read from its `exp`

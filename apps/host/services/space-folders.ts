@@ -1,11 +1,11 @@
 /**
- * GET /api/space-folders: herdr-app's sidebar folders (packages/protocol/space-folders.ts), read from the file its
+ * GET /api/space-folders: herdr-app's sidebar folders (packages/wire/space-folders.ts), read from the file its
  * `folders` mod keeps. A server whose panes are on another machine has no such file (`path` null): no folders.
  */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { spaceFoldersOf } from "../../../packages/protocol/space-folders.ts";
+import { spaceFoldersOf } from "../../../packages/wire/space-folders.ts";
 import { jsonResponse } from "../platform/http.ts";
 
 export const spaceFoldersPath = (home = homedir()): string => join(home, ".config", "herdr-kai", "folders.json");
